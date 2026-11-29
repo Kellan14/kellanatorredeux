@@ -188,3 +188,157 @@ export async function getDbSeasons(supabase: any): Promise<number[]> {
   for (let s = min; s <= max; s++) seasons.push(s)
   return seasons
 }
+
+// --- team labels -------------------------------------------------------------
+//
+// games.player_N_team is denormalised from the match roster, and for whole
+// seasons it is inverted: every player carries the OPPOSING team's code.
+// player_match_participation.team is the authoritative value, so it is the
+// reference here rather than a heuristic.
+
+export interface TeamLabelSeason {
+  season: number
+  checked: number
+  agree: number
+  swapped: number // carries the other side's code
+  other: number // neither side's code (legacy long names)
+  uncovered: number // no participation row to compare against
+}
+
+export interface TeamLabelResult {
+  seasons: TeamLabelSeason[]
+  checkedTotal: number
+  swappedTotal: number
+  otherTotal: number
+  uncoveredTotal: number
+}
+
+interface TeamLabelGame {
+  id: number
+  season: number
+  match_key: string
+  home_team: string | null
+  away_team: string | null
+  [slot: string]: any
+}
+
+const SLOTS = [1, 2, 3, 4] as const
+
+async function loadTeamTruth(supabase: any): Promise<Map<string, string>> {
+  const rows = await fetchAllRecords<{ match_key: string; player_name: string; team: string }>(
+    () => supabase.from('player_match_participation').select('match_key, player_name, team')
+  )
+  return new Map(rows.filter(r => r.match_key && r.player_name).map(r => [`${r.match_key}|${r.player_name}`, r.team]))
+}
+
+async function loadTeamGames(supabase: any, seasons?: number[]): Promise<TeamLabelGame[]> {
+  const columns = 'id, season, match_key, home_team, away_team, '
+    + SLOTS.map(i => `player_${i}_name, player_${i}_team`).join(', ')
+  return fetchAllRecords<TeamLabelGame>(() => {
+    const query = supabase.from('games').select(columns)
+    return seasons?.length ? query.in('season', seasons) : query
+  })
+}
+
+/** Compare every games.player_N_team against the match roster. Read-only. */
+export async function checkTeamLabels(supabase: any): Promise<TeamLabelResult> {
+  const truth = await loadTeamTruth(supabase)
+  const games = await loadTeamGames(supabase)
+
+  const bySeason = new Map<number, TeamLabelSeason>()
+  for (const game of games) {
+    let row = bySeason.get(game.season)
+    if (!row) {
+      row = { season: game.season, checked: 0, agree: 0, swapped: 0, other: 0, uncovered: 0 }
+      bySeason.set(game.season, row)
+    }
+    for (const slot of SLOTS) {
+      const name = game[`player_${slot}_name`]
+      const label = game[`player_${slot}_team`]
+      if (!name || !label) continue
+      const expected = truth.get(`${game.match_key}|${name}`)
+      if (expected === undefined) { row.uncovered += 1; continue }
+      row.checked += 1
+      if (expected === label) row.agree += 1
+      else if (label === (expected === game.home_team ? game.away_team : game.home_team)) row.swapped += 1
+      else row.other += 1
+    }
+  }
+
+  // Array.from rather than a spread: tsconfig targets es5.
+  const seasons = Array.from(bySeason.values()).sort((a, b) => a.season - b.season)
+  return {
+    seasons,
+    checkedTotal: seasons.reduce((n, s) => n + s.checked, 0),
+    swappedTotal: seasons.reduce((n, s) => n + s.swapped, 0),
+    otherTotal: seasons.reduce((n, s) => n + s.other, 0),
+    uncoveredTotal: seasons.reduce((n, s) => n + s.uncovered, 0),
+  }
+}
+
+export interface TeamLabelRepair {
+  seasons: number[]
+  gamesScanned: number
+  rowsChanged: number
+  cellsChanged: number
+  perSeason: Record<number, number>
+  skippedUncovered: number
+  dryRun: boolean
+}
+
+/**
+ * Rewrite games.player_N_team from the match roster for the given seasons.
+ *
+ * Season-scoped on purpose: a run stays inside the route's time budget, and
+ * each run gets its own provenance entry rather than one opaque bulk edit.
+ * Cells with no participation row are left untouched -- there is nothing
+ * authoritative to set them to, and guessing is how bad data gets laundered.
+ */
+export async function repairTeamLabels(
+  supabase: any,
+  seasons: number[],
+  dryRun: boolean
+): Promise<TeamLabelRepair> {
+  const truth = await loadTeamTruth(supabase)
+  const games = await loadTeamGames(supabase, seasons)
+
+  const perSeason: Record<number, number> = {}
+  const updates: { id: number; patch: Record<string, string> }[] = []
+  let cellsChanged = 0
+  let skippedUncovered = 0
+
+  for (const game of games) {
+    const patch: Record<string, string> = {}
+    for (const slot of SLOTS) {
+      const name = game[`player_${slot}_name`]
+      if (!name) continue
+      const expected = truth.get(`${game.match_key}|${name}`)
+      if (expected === undefined) { skippedUncovered += 1; continue }
+      if (expected === game[`player_${slot}_team`]) continue
+      patch[`player_${slot}_team`] = expected
+    }
+    const changed = Object.keys(patch).length
+    if (!changed) continue
+    cellsChanged += changed
+    perSeason[game.season] = (perSeason[game.season] ?? 0) + changed
+    updates.push({ id: game.id, patch })
+  }
+
+  if (!dryRun) {
+    const BATCH = 25
+    for (let index = 0; index < updates.length; index += BATCH) {
+      const slice = updates.slice(index, index + BATCH)
+      await Promise.all(slice.map(u => supabase.from('games').update(u.patch).eq('id', u.id)))
+    }
+  }
+
+  return {
+    seasons,
+    gamesScanned: games.length,
+    rowsChanged: updates.length,
+    cellsChanged,
+    perSeason,
+    skippedUncovered,
+    dryRun,
+  }
+}

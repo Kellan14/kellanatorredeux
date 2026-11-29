@@ -35,6 +35,35 @@ interface IntegrityReport {
   triggered_by: string | null
 }
 
+interface TeamLabelSeason {
+  season: number
+  checked: number
+  agree: number
+  swapped: number
+  other: number
+  uncovered: number
+}
+
+interface TeamLabelResult {
+  seasons: TeamLabelSeason[]
+  checkedTotal: number
+  swappedTotal: number
+  otherTotal: number
+  uncoveredTotal: number
+}
+
+interface ProvenanceEntry {
+  batch_id: string
+  applied_at: string
+  category: string
+  entity: string
+  season_range: string | null
+  description: string | null
+  reason: string | null
+  source: string | null
+  rows_affected: number | null
+}
+
 interface Props {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -45,6 +74,13 @@ export function IntegrityManager({ open, onOpenChange }: Props) {
   const [loading, setLoading] = useState(false)
   const [running, setRunning] = useState<'current' | 'full' | null>(null)
   const [neverRun, setNeverRun] = useState(false)
+  const [provenance, setProvenance] = useState<ProvenanceEntry[]>([])
+  const [teamLabels, setTeamLabels] = useState<TeamLabelResult | null>(null)
+  const [checkingLabels, setCheckingLabels] = useState(false)
+  const [repairSeason, setRepairSeason] = useState<number | null>(null)
+  const [repairReason, setRepairReason] = useState('')
+  const [repairBusy, setRepairBusy] = useState(false)
+  const [repairNote, setRepairNote] = useState<string | null>(null)
 
   useEffect(() => {
     if (open) loadReport()
@@ -56,6 +92,7 @@ export function IntegrityManager({ open, onOpenChange }: Props) {
       const res = await fetch('/api/integrity-check?read=true')
       const data = await res.json()
       setReport(data.report || null)
+      setProvenance(data.provenance || [])
       setNeverRun(!data.report)
     } catch (e) {
       console.error('Error loading integrity report:', e)
@@ -81,6 +118,58 @@ export function IntegrityManager({ open, onOpenChange }: Props) {
       alert('Integrity check failed. Check console.')
     } finally {
       setRunning(null)
+    }
+  }
+
+  const runTeamLabelCheck = async () => {
+    setCheckingLabels(true)
+    setRepairNote(null)
+    try {
+      const res = await authFetch('/api/integrity-check?teamLabels=true')
+      const data = await res.json()
+      if (!res.ok) {
+        alert(`Error: ${data.error || res.statusText}`)
+        return
+      }
+      setTeamLabels(data.teamLabels || null)
+    } catch (e) {
+      console.error('Team label check failed:', e)
+      alert('Team label check failed. Check console.')
+    } finally {
+      setCheckingLabels(false)
+    }
+  }
+
+  const runRepair = async (dryRun: boolean) => {
+    if (repairSeason == null) return
+    setRepairBusy(true)
+    setRepairNote(null)
+    try {
+      const res = await authFetch('/api/integrity-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'fix-team-labels', seasons: [repairSeason], reason: repairReason, dryRun }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        setRepairNote(data.error || res.statusText)
+        return
+      }
+      const r = data.result
+      setRepairNote(
+        `${dryRun ? 'Dry run' : 'Applied'}: ${r.cellsChanged} cells across ${r.rowsChanged} games in season ${repairSeason}`
+        + (r.skippedUncovered ? `, ${r.skippedUncovered} left alone (no roster row)` : '')
+        + (dryRun ? '. Nothing written.' : '. Recorded in the change history below.')
+      )
+      if (!dryRun) {
+        await loadReport()
+        await runTeamLabelCheck()
+      }
+    } catch (e) {
+      console.error('Repair failed:', e)
+      setRepairNote('Repair failed. Check console.')
+    } finally {
+      setRepairBusy(false)
     }
   }
 
@@ -197,6 +286,140 @@ export function IntegrityManager({ open, onOpenChange }: Props) {
             })()}
           </div>
         ) : null}
+
+        {/* Team labels: games.player_N_team vs the match roster */}
+        <div className="mt-6 border-t pt-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold">Team labels</h3>
+              <p className="text-xs text-muted-foreground">
+                games.player_N_team against player_match_participation, which is authoritative.
+              </p>
+            </div>
+            <Button onClick={runTeamLabelCheck} disabled={checkingLabels} variant="outline" size="sm">
+              {checkingLabels ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              <span className="ml-2">Check</span>
+            </Button>
+          </div>
+
+          {teamLabels && (
+            <>
+              <div className="grid grid-cols-4 gap-2">
+                {stat('Checked', teamLabels.checkedTotal)}
+                {stat('Swapped', teamLabels.swappedTotal, true)}
+                {stat('Unmatched', teamLabels.otherTotal, true)}
+                {stat('No roster row', teamLabels.uncoveredTotal)}
+              </div>
+
+              <ScrollArea className="max-h-[200px] border rounded-lg">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-background">
+                    <tr className="border-b">
+                      <th className="text-left p-2">Season</th>
+                      <th className="text-right p-2">Checked</th>
+                      <th className="text-right p-2">Correct</th>
+                      <th className="text-right p-2">Swapped</th>
+                      <th className="text-right p-2">Unmatched</th>
+                      <th className="text-right p-2" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {teamLabels.seasons.map((row) => {
+                      const broken = row.swapped + row.other
+                      return (
+                        <tr key={row.season} className={`border-b ${broken > 0 ? 'bg-red-500/5' : ''}`}>
+                          <td className="p-2 font-medium">S{row.season}</td>
+                          <td className="p-2 text-right">{row.checked}</td>
+                          <td className="p-2 text-right">{row.agree}</td>
+                          <td className="p-2 text-right">{row.swapped || ''}</td>
+                          <td className="p-2 text-right">{row.other || ''}</td>
+                          <td className="p-2 text-right">
+                            {broken > 0 && (
+                              <Button size="sm" variant={repairSeason === row.season ? 'default' : 'ghost'}
+                                onClick={() => { setRepairSeason(row.season); setRepairNote(null) }}>
+                                Select
+                              </Button>
+                            )}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </ScrollArea>
+
+              {repairSeason != null && (
+                <div className="rounded-lg border p-3 space-y-2">
+                  <div className="text-sm font-medium">Repair season {repairSeason}</div>
+                  <p className="text-xs text-muted-foreground">
+                    Rewrites player_N_team from the match roster. Cells with no roster row are left
+                    alone. Applying also rebuilds the top-picks cache, which attributes picks by this
+                    field. One season at a time, so each run stays in budget and gets its own record.
+                  </p>
+                  <textarea
+                    className="w-full rounded-md border bg-background p-2 text-sm"
+                    rows={2}
+                    placeholder="Why is this change being made? (required, recorded permanently)"
+                    value={repairReason}
+                    onChange={(e) => setRepairReason(e.target.value)}
+                  />
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="outline" disabled={repairBusy} onClick={() => runRepair(true)}>
+                      {repairBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                      <span className={repairBusy ? 'ml-2' : ''}>Dry run</span>
+                    </Button>
+                    <Button size="sm" className="bg-red-600 hover:bg-red-700"
+                      disabled={repairBusy || repairReason.trim().length < 10}
+                      onClick={() => runRepair(false)}>
+                      Apply
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => { setRepairSeason(null); setRepairNote(null) }}>
+                      Cancel
+                    </Button>
+                  </div>
+                  {repairReason.trim().length < 10 && (
+                    <p className="text-xs text-muted-foreground">A reason of at least 10 characters is required to apply.</p>
+                  )}
+                  {repairNote && <p className="text-xs font-medium">{repairNote}</p>}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Every tracked edit, newest first */}
+        <div className="mt-6 border-t pt-4 space-y-2">
+          <h3 className="text-sm font-semibold">Change history</h3>
+          <p className="text-xs text-muted-foreground">
+            Every recorded edit to the data, with its reason and source.
+          </p>
+          {provenance.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Nothing recorded yet.</p>
+          ) : (
+            <ScrollArea className="max-h-[240px] border rounded-lg">
+              <div className="divide-y">
+                {provenance.map((entry) => (
+                  <div key={entry.batch_id} className="p-2 text-xs space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">{entry.category}</span>
+                      <span className="text-muted-foreground">
+                        {new Date(entry.applied_at).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="text-muted-foreground">
+                      {entry.entity}
+                      {entry.season_range ? ` · seasons ${entry.season_range}` : ''}
+                      {entry.rows_affected != null ? ` · ${entry.rows_affected} rows` : ''}
+                      {entry.source ? ` · from ${entry.source}` : ''}
+                    </div>
+                    {entry.description && <div>{entry.description}</div>}
+                    {entry.reason && <div className="italic">Why: {entry.reason}</div>}
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   )
