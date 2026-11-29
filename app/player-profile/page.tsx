@@ -72,6 +72,18 @@ interface TeamHistory {
   seasons: number[]
 }
 
+// Shape returned by /api/player-machine-stats.
+interface PopsDetailRow {
+  matchKey: string | null
+  round: number
+  match: string
+  week: number
+  season: number
+  venue: string
+  score: number
+  points: number
+}
+
 interface MachinePops {
   machine: string
   games: number
@@ -90,6 +102,9 @@ export default function PlayerProfilePage() {
   // Long form is the sitewide display name; the canon lives in the DB.
   const { display: getMachineDisplayName, machines: canonMachines } = useMachineCanon()
   const popsMachineNames = useMemo(() => new Map(canonMachines.map(m => [m.key.toLowerCase(), m.displayName])), [canonMachines])
+  // POPS rows are case-folded for grouping, but games.machine is not, and the
+  // stats endpoint matches it exactly. Map back to the canon key.
+  const popsMachineKeys = useMemo(() => new Map(canonMachines.map(m => [m.key.toLowerCase(), m.key])), [canonMachines])
   const router = useRouter()
   const { players } = usePlayerNames()
   const [selectedPlayer, setSelectedPlayer] = useState<string>('')
@@ -119,7 +134,19 @@ export default function PlayerProfilePage() {
   const [venues, setVenues] = useState<Venue[]>([])
   const [loadingPops, setLoadingPops] = useState(false)
   const [availableSeasons, setAvailableSeasons] = useState<number[]>([])
-  const currentMachines = useMemo(() => currentPopsMachines(venues, currentVenueKeys ?? [], popsVenue), [venues, currentVenueKeys, popsVenue])
+  // Venue Specific gates whether the chosen venue is applied, so you can flip
+  // between one venue and all of them without losing the selection. Defaults
+  // on, which keeps the dropdown behaving as it did before.
+  const [popsVenueSpecific, setPopsVenueSpecific] = useState(true)
+  const effectivePopsVenue = popsVenueSpecific ? popsVenue : 'all'
+
+  // Drill-down: the individual games behind one machine's POPS.
+  const [popsDetailMachine, setPopsDetailMachine] = useState<string | null>(null)
+  const [popsDetailRows, setPopsDetailRows] = useState<PopsDetailRow[]>([])
+  const [popsDetailOpen, setPopsDetailOpen] = useState(false)
+  const [loadingPopsDetail, setLoadingPopsDetail] = useState(false)
+
+  const currentMachines = useMemo(() => currentPopsMachines(venues, currentVenueKeys ?? [], effectivePopsVenue), [venues, currentVenueKeys, effectivePopsVenue])
   const visibleMachinePops = historicalPopsMachines ? machinePops : machinePops.filter(m => currentMachines.has(m.machine.toLowerCase()))
   const loadingVisiblePops = loadingPops || (!historicalPopsMachines && loadingInventory)
 
@@ -152,7 +179,7 @@ export default function PlayerProfilePage() {
       setLoadingPops(false)
     }
     return () => request.abort()
-  }, [selectedPlayer, popsSeasonStart, popsSeasonEnd, popsVenue])
+  }, [selectedPlayer, popsSeasonStart, popsSeasonEnd, effectivePopsVenue])
 
   // Load player data and their machines when selected
   useEffect(() => {
@@ -220,6 +247,39 @@ export default function PlayerProfilePage() {
     }
   }
 
+  const openPopsDetail = async (machineKey: string) => {
+    if (!selectedPlayer) return
+    setPopsDetailMachine(machineKey)
+    setPopsDetailRows([])
+    setPopsDetailOpen(true)
+    setLoadingPopsDetail(true)
+    try {
+      // /api/player-machine-stats already returns the per-game rows behind a
+      // player's record on one machine, so there is no second endpoint for
+      // this. It matches games.machine exactly and treats an empty venue as
+      // "all", unlike the POPS aggregate which uses the string "all".
+      const params = new URLSearchParams({
+        player: selectedPlayer,
+        machine: popsMachineKeys.get(machineKey.toLowerCase()) ?? machineKey,
+        seasonStart: popsSeasonStart.toString(),
+        seasonEnd: popsSeasonEnd.toString(),
+        venue: effectivePopsVenue === 'all' ? '' : effectivePopsVenue,
+      })
+      const response = await fetch(`/api/player-machine-stats?${params}`)
+      if (response.ok) {
+        const data = await response.json()
+        setPopsDetailRows(data.stats || [])
+      } else {
+        setPopsDetailRows([])
+      }
+    } catch (error) {
+      console.error('Error loading POPS detail:', error)
+      setPopsDetailRows([])
+    } finally {
+      setLoadingPopsDetail(false)
+    }
+  }
+
   const loadMachinePops = async (signal: AbortSignal) => {
     if (!selectedPlayer) return
     setLoadingPops(true)
@@ -229,7 +289,7 @@ export default function PlayerProfilePage() {
         player: selectedPlayer,
         seasonStart: popsSeasonStart.toString(),
         seasonEnd: popsSeasonEnd.toString(),
-        venue: popsVenue
+        venue: effectivePopsVenue
       })
 
       const response = await fetch(`/api/player-pops-by-machine?${params}`, { signal })
@@ -585,6 +645,20 @@ export default function PlayerProfilePage() {
                       </SelectContent>
                     </Select>
                   </div>
+                  <div className="flex items-center space-x-2">
+                    <Checkbox
+                      id="pops-venue-specific"
+                      checked={popsVenue !== 'all' && popsVenueSpecific}
+                      disabled={popsVenue === 'all'}
+                      onCheckedChange={checked => setPopsVenueSpecific(checked === true)}
+                    />
+                    <label
+                      htmlFor="pops-venue-specific"
+                      className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
+                    >
+                      Venue Specific
+                    </label>
+                  </div>
                   <label className="flex cursor-pointer items-center gap-2 text-sm">
                     <Checkbox checked={historicalPopsMachines}
                       onCheckedChange={checked => setHistoricalPopsMachines(checked === true)} />
@@ -610,7 +684,12 @@ export default function PlayerProfilePage() {
                       </thead>
                       <tbody>
                         {visibleMachinePops.map((m) => (
-                          <tr key={m.machine} className="border-b hover:bg-muted/50">
+                          <tr
+                            key={m.machine}
+                            className="border-b hover:bg-muted/50 cursor-pointer"
+                            onClick={() => openPopsDetail(m.machine)}
+                            title="Show the games behind this figure"
+                          >
                             <td className="p-2 font-medium">{popsMachineNames.get(m.machine.toLowerCase()) ?? m.machine}</td>
                             <td className="p-2 text-right">{m.games}</td>
                             <td className="p-2 text-right">{m.totalPoints}</td>
@@ -641,6 +720,73 @@ export default function PlayerProfilePage() {
               </CardContent>
             )}
           </Card>
+
+          {/* POPS drill-down: the games behind one machine's figure */}
+          <Dialog open={popsDetailOpen} onOpenChange={setPopsDetailOpen}>
+            <DialogContent className="max-w-3xl max-h-[80vh] overflow-y-auto">
+              <DialogHeader>
+                <DialogTitle>
+                  {popsDetailMachine
+                    ? popsMachineNames.get(popsDetailMachine.toLowerCase()) ?? popsDetailMachine
+                    : ''}
+                </DialogTitle>
+                <DialogDescription>
+                  {(() => {
+                    const row = machinePops.find(m => m.machine === popsDetailMachine)
+                    const where = effectivePopsVenue === 'all' ? 'all venues' : effectivePopsVenue
+                    const seasons = `seasons ${popsSeasonStart}-${popsSeasonEnd === 99 ? 'current' : popsSeasonEnd}`
+                    return row
+                      ? `${row.games} games · ${row.totalPoints} of ${row.totalPossible} points · ${row.pops.toFixed(1)}% POPS · ${where} · ${seasons}`
+                      : `${where} · ${seasons}`
+                  })()}
+                </DialogDescription>
+              </DialogHeader>
+
+              {loadingPopsDetail && <p className="text-muted-foreground">Loading games...</p>}
+
+              {!loadingPopsDetail && popsDetailRows.length === 0 && (
+                <p className="text-muted-foreground">No games found for these filters.</p>
+              )}
+
+              {!loadingPopsDetail && popsDetailRows.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b">
+                        <th className="text-left p-2">Season</th>
+                        <th className="text-left p-2">Week</th>
+                        <th className="text-left p-2">Round</th>
+                        <th className="text-left p-2">Venue</th>
+                        <th className="text-right p-2">Score</th>
+                        <th className="text-right p-2">Points</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {popsDetailRows.map((row, index) => (
+                        <tr key={`${row.matchKey ?? 'game'}-${row.round}-${index}`} className="border-b hover:bg-muted/50">
+                          <td className="p-2">{row.season}</td>
+                          <td className="p-2">{row.week}</td>
+                          <td className="p-2">{row.round || '-'}</td>
+                          <td className="p-2">{row.venue}</td>
+                          <td className="p-2 text-right tabular-nums">{row.score.toLocaleString()}</td>
+                          <td className="p-2 text-right font-semibold">{row.points}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="font-semibold">
+                        <td className="p-2" colSpan={4}>{popsDetailRows.length} games</td>
+                        <td className="p-2 text-right" />
+                        <td className="p-2 text-right">
+                          {popsDetailRows.reduce((sum, row) => sum + row.points, 0)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              )}
+            </DialogContent>
+          </Dialog>
 
           {/* Top 10 Achievements */}
           {achievements.length > 0 && (
