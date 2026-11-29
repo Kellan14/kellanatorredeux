@@ -191,26 +191,58 @@ export async function getDbSeasons(supabase: any): Promise<number[]> {
 
 // --- team labels -------------------------------------------------------------
 //
-// games.player_N_team is denormalised from the match roster, and for whole
-// seasons it is inverted: every player carries the OPPOSING team's code.
-// player_match_participation.team is the authoritative value, so it is the
-// reference here rather than a heuristic.
+// Two columns on `games` are wrong for older seasons, and they have to be
+// fixed together:
+//
+//   player_N_team   inverted for s2-12, s14-16 and s18 -- every player carries
+//                   the OPPOSING team's code. player_match_participation holds
+//                   the real value.
+//   home_team /     long team names for s2-10 (mixed in s11-12) where every
+//   away_team       other season uses the short code.
+//
+// Fixing only the first would make things worse rather than better: several
+// consumers compare the two columns directly, so roster codes sitting beside
+// long names would leave top-picks-cache collecting nothing at all and
+// player-machine-stats naming the wrong opponent. The short codes come from
+// the match_key, whose last two segments are always away-then-home across
+// every key format the table uses; checked against the roster that holds for
+// 70,252 of 70,604 games.
+//
+// `games` is derived data -- mnp_reference_games and the GitHub archive are
+// the untouched originals -- so this is re-derivable rather than destructive.
 
 export interface TeamLabelSeason {
   season: number
-  checked: number
-  agree: number
-  swapped: number // carries the other side's code
-  other: number // neither side's code (legacy long names)
-  uncovered: number // no participation row to compare against
+  games: number
+  /** player_N_team cells disagreeing with the roster. */
+  labelsWrong: number
+  /** home_team / away_team cells not stored as the short code. */
+  teamColumnsWrong: number
+  /** Cells with no roster row; left alone rather than guessed. */
+  uncovered: number
+  /** Games whose teams were recovered from the long names, not the match_key. */
+  resolvedByName: number
+  /** Games with two rostered teams we still could not line up; skipped. */
+  exceptions: number
+  /** Games that are not a two-team league fixture at all; skipped by design. */
+  nonLeague: number
+  /** Games actually written (0 on a dry run). */
+  rowsChanged: number
+  /** Plain-language summary of what was wrong with this season. */
+  problem: string
 }
 
 export interface TeamLabelResult {
   seasons: TeamLabelSeason[]
-  checkedTotal: number
-  swappedTotal: number
-  otherTotal: number
+  labelsWrongTotal: number
+  teamColumnsWrongTotal: number
   uncoveredTotal: number
+  resolvedByNameTotal: number
+  exceptionsTotal: number
+  nonLeagueTotal: number
+  rowsChanged: number
+  cellsChanged: number
+  dryRun: boolean
 }
 
 interface TeamLabelGame {
@@ -224,121 +256,227 @@ interface TeamLabelGame {
 
 const SLOTS = [1, 2, 3, 4] as const
 
-async function loadTeamTruth(supabase: any): Promise<Map<string, string>> {
+/**
+ * Away and home codes from a match_key. Every format the archive has used
+ * ends in -away-home, whatever precedes it (s24-5-twc-dcv, wk1-tsv-tnd,
+ * castle-civil-war). Only trusted once it agrees with the match roster.
+ */
+function codesFromMatchKey(matchKey: string | null): { away: string; home: string } | null {
+  const parts = String(matchKey || '').split('-')
+  if (parts.length < 2) return null
+  return {
+    away: parts[parts.length - 2].toUpperCase(),
+    home: parts[parts.length - 1].toUpperCase(),
+  }
+}
+
+const normName = (value: string | null) => String(value || '').trim().toLowerCase()
+
+async function loadTeamTruth(supabase: any) {
   const rows = await fetchAllRecords<{ match_key: string; player_name: string; team: string }>(
     () => supabase.from('player_match_participation').select('match_key, player_name, team')
   )
-  return new Map(rows.filter(r => r.match_key && r.player_name).map(r => [`${r.match_key}|${r.player_name}`, r.team]))
+  const byPlayer = new Map<string, string>()
+  const byMatch = new Map<string, Set<string>>()
+  for (const row of rows) {
+    if (!row.match_key || !row.player_name) continue
+    byPlayer.set(`${row.match_key}|${row.player_name}`, row.team)
+    let set = byMatch.get(row.match_key)
+    if (!set) { set = new Set(); byMatch.set(row.match_key, set) }
+    set.add(row.team)
+  }
+  return { byPlayer, byMatch }
 }
 
-async function loadTeamGames(supabase: any, seasons?: number[]): Promise<TeamLabelGame[]> {
+async function loadTeamGames(supabase: any): Promise<TeamLabelGame[]> {
   const columns = 'id, season, match_key, home_team, away_team, '
     + SLOTS.map(i => `player_${i}_name, player_${i}_team`).join(', ')
-  return fetchAllRecords<TeamLabelGame>(() => {
-    const query = supabase.from('games').select(columns)
-    return seasons?.length ? query.in('season', seasons) : query
-  })
+  return fetchAllRecords<TeamLabelGame>(() => supabase.from('games').select(columns))
 }
 
-/** Compare every games.player_N_team against the match roster. Read-only. */
-export async function checkTeamLabels(supabase: any): Promise<TeamLabelResult> {
-  const truth = await loadTeamTruth(supabase)
-  const games = await loadTeamGames(supabase)
-
-  const bySeason = new Map<number, TeamLabelSeason>()
-  for (const game of games) {
-    let row = bySeason.get(game.season)
-    if (!row) {
-      row = { season: game.season, checked: 0, agree: 0, swapped: 0, other: 0, uncovered: 0 }
-      bySeason.set(game.season, row)
-    }
-    for (const slot of SLOTS) {
-      const name = game[`player_${slot}_name`]
-      const label = game[`player_${slot}_team`]
-      if (!name || !label) continue
-      const expected = truth.get(`${game.match_key}|${name}`)
-      if (expected === undefined) { row.uncovered += 1; continue }
-      row.checked += 1
-      if (expected === label) row.agree += 1
-      else if (label === (expected === game.home_team ? game.away_team : game.home_team)) row.swapped += 1
-      else row.other += 1
-    }
-  }
-
-  // Array.from rather than a spread: tsconfig targets es5.
-  const seasons = Array.from(bySeason.values()).sort((a, b) => a.season - b.season)
-  return {
-    seasons,
-    checkedTotal: seasons.reduce((n, s) => n + s.checked, 0),
-    swappedTotal: seasons.reduce((n, s) => n + s.swapped, 0),
-    otherTotal: seasons.reduce((n, s) => n + s.other, 0),
-    uncoveredTotal: seasons.reduce((n, s) => n + s.uncovered, 0),
-  }
-}
-
-export interface TeamLabelRepair {
-  seasons: number[]
-  gamesScanned: number
-  rowsChanged: number
-  cellsChanged: number
-  perSeason: Record<number, number>
-  skippedUncovered: number
-  dryRun: boolean
+/** Does this match_key's parse agree with who actually played? */
+function keyAgrees(codes: { away: string; home: string } | null, roster: Set<string> | undefined) {
+  return !!codes && !!roster && roster.size === 2 && roster.has(codes.away) && roster.has(codes.home)
 }
 
 /**
- * Rewrite games.player_N_team from the match roster for the given seasons.
- *
- * Season-scoped on purpose: a run stays inside the route's time budget, and
- * each run gets its own provenance entry rather than one opaque bulk edit.
- * Cells with no participation row are left untouched -- there is nothing
- * authoritative to set them to, and guessing is how bad data gets laundered.
+ * Learns "Pants Optional" -> "CPO" from the games whose match_key already
+ * agrees with the roster. Early seasons stored long names in home_team /
+ * away_team and short codes in the key, so the overlap between the two eras
+ * is itself the lookup table -- no hand-maintained alias list to go stale.
  */
-export async function repairTeamLabels(
-  supabase: any,
-  seasons: number[],
-  dryRun: boolean
-): Promise<TeamLabelRepair> {
-  const truth = await loadTeamTruth(supabase)
-  const games = await loadTeamGames(supabase, seasons)
+function learnNameCodes(games: TeamLabelGame[], byMatch: Map<string, Set<string>>) {
+  const counts = new Map<string, Map<string, number>>()
+  const add = (name: string | null, code: string) => {
+    const key = normName(name)
+    if (!key) return
+    let inner = counts.get(key)
+    if (!inner) { inner = new Map(); counts.set(key, inner) }
+    inner.set(code, (inner.get(code) ?? 0) + 1)
+  }
+  for (const game of games) {
+    const codes = codesFromMatchKey(game.match_key)
+    if (!keyAgrees(codes, byMatch.get(game.match_key))) continue
+    add(game.home_team, codes!.home)
+    add(game.away_team, codes!.away)
+  }
+  // A name that drifted between codes keeps its dominant one; the roster check
+  // at the call site is what actually guarantees the choice is right.
+  const nameToCode = new Map<string, string>()
+  for (const [name, inner] of Array.from(counts.entries())) {
+    const best = Array.from(inner.entries()).sort((a, b) => b[1] - a[1])[0]
+    if (best) nameToCode.set(name, best[0])
+  }
+  return nameToCode
+}
 
-  const perSeason: Record<number, number> = {}
+function describe(row: TeamLabelSeason): string {
+  const parts: string[] = []
+  if (row.labelsWrong) parts.push(`${row.labelsWrong} player team labels carried the wrong team`)
+  if (row.teamColumnsWrong) parts.push(`${row.teamColumnsWrong} home/away values were not the short team code`)
+  let text = parts.length ? parts.join('; ') + '.' : 'Nothing wrong.'
+  if (row.resolvedByName) {
+    text += ` ${row.resolvedByName} games had a match_key that disagreed with the roster;`
+      + ' their teams came from the long names in home_team / away_team instead.'
+  }
+  if (row.uncovered) text += ` ${row.uncovered} cells have no roster row and were left alone.`
+  if (row.nonLeague) {
+    text += ` ${row.nonLeague} games are not two-team league fixtures (no roster, or players from many teams)`
+      + ' and were left alone.'
+  }
+  if (row.exceptions) text += ` ${row.exceptions} games could not be lined up with their roster and were skipped.`
+  return text
+}
+
+/**
+ * One pass over every season, fixing both the player_N_team labels and the
+ * home_team / away_team codes together.
+ *
+ * They have to move together: top-picks-cache decides which side picked a
+ * machine by comparing player_N_team against home_team / away_team, so
+ * rewriting one column and not the other would leave the cache collecting
+ * nothing. Teams come from player_match_participation, which is imported from
+ * the archive lineups and is the league's own record of who played for whom.
+ *
+ * Nothing is guessed. A game is only rewritten when the match has exactly two
+ * rostered teams and we can say which of them was home, either from the
+ * match_key or from the long names. Everything else is reported, not touched.
+ */
+export async function scanTeamLabels(supabase: any, apply: boolean): Promise<TeamLabelResult> {
+  const { byPlayer, byMatch } = await loadTeamTruth(supabase)
+  const games = await loadTeamGames(supabase)
+  const nameToCode = learnNameCodes(games, byMatch)
+
+  const bySeason = new Map<number, TeamLabelSeason>()
   const updates: { id: number; patch: Record<string, string> }[] = []
   let cellsChanged = 0
-  let skippedUncovered = 0
 
   for (const game of games) {
+    let row = bySeason.get(game.season)
+    if (!row) {
+      row = {
+        season: game.season, games: 0, labelsWrong: 0, teamColumnsWrong: 0, uncovered: 0,
+        resolvedByName: 0, exceptions: 0, nonLeague: 0, rowsChanged: 0, problem: '',
+      }
+      bySeason.set(game.season, row)
+    }
+    row.games += 1
+
+    // A fixture without exactly two rostered teams is not a league match --
+    // s8-eos-1 is an end-of-season event whose players come from eight teams
+    // and whose source names them "Home 1" / "Away 1". There is no correct
+    // label to write, so it is counted and left exactly as imported.
+    const roster = byMatch.get(game.match_key)
+    if (!roster || roster.size !== 2) { row.nonLeague += 1; continue }
+
+    let codes = codesFromMatchKey(game.match_key)
+    let viaName = false
+    if (!keyAgrees(codes, roster)) {
+      const home = nameToCode.get(normName(game.home_team))
+      const away = nameToCode.get(normName(game.away_team))
+      if (home && away && home !== away && roster.has(home) && roster.has(away)) {
+        codes = { home, away }
+        viaName = true
+      } else {
+        row.exceptions += 1
+        continue
+      }
+    }
+    if (viaName) row.resolvedByName += 1
+
     const patch: Record<string, string> = {}
+    if (game.home_team !== codes!.home) { patch.home_team = codes!.home; row.teamColumnsWrong += 1 }
+    if (game.away_team !== codes!.away) { patch.away_team = codes!.away; row.teamColumnsWrong += 1 }
+
     for (const slot of SLOTS) {
       const name = game[`player_${slot}_name`]
       if (!name) continue
-      const expected = truth.get(`${game.match_key}|${name}`)
-      if (expected === undefined) { skippedUncovered += 1; continue }
+      const expected = byPlayer.get(`${game.match_key}|${name}`)
+      if (expected === undefined) { row.uncovered += 1; continue }
       if (expected === game[`player_${slot}_team`]) continue
       patch[`player_${slot}_team`] = expected
+      row.labelsWrong += 1
     }
+
     const changed = Object.keys(patch).length
     if (!changed) continue
     cellsChanged += changed
-    perSeason[game.season] = (perSeason[game.season] ?? 0) + changed
+    row.rowsChanged += 1
     updates.push({ id: game.id, patch })
   }
 
-  if (!dryRun) {
-    const BATCH = 25
-    for (let index = 0; index < updates.length; index += BATCH) {
-      const slice = updates.slice(index, index + BATCH)
-      await Promise.all(slice.map(u => supabase.from('games').update(u.patch).eq('id', u.id)))
+  if (apply) {
+    // Tens of thousands of rows, but far fewer distinct corrections: both sides
+    // of a match get the same home/away codes, and whole slates of games get
+    // the same label flip. Grouping identical patches turns one request per row
+    // into one per correction, which is the difference between minutes and the
+    // better part of an hour.
+    const byPatch = new Map<string, number[]>()
+    for (const update of updates) {
+      const signature = JSON.stringify(update.patch)
+      let ids = byPatch.get(signature)
+      if (!ids) { ids = []; byPatch.set(signature, ids) }
+      ids.push(update.id)
     }
+    const calls: (() => Promise<any>)[] = []
+    const IDS_PER_CALL = 200
+    for (const [signature, ids] of Array.from(byPatch.entries())) {
+      const patch = JSON.parse(signature)
+      for (let index = 0; index < ids.length; index += IDS_PER_CALL) {
+        const slice = ids.slice(index, index + IDS_PER_CALL)
+        calls.push(() => supabase.from('games').update(patch).in('id', slice))
+      }
+    }
+    const CONCURRENCY = 12
+    for (let index = 0; index < calls.length; index += CONCURRENCY) {
+      const results = await Promise.all(calls.slice(index, index + CONCURRENCY).map(call => call()))
+      for (const result of results) {
+        if (result?.error) throw new Error(`games update failed: ${result.error.message}`)
+      }
+    }
+  } else {
+    for (const row of Array.from(bySeason.values())) row.rowsChanged = 0
   }
 
+  const seasons = Array.from(bySeason.values()).sort((a, b) => a.season - b.season)
+  for (const row of seasons) row.problem = describe(row)
+  const sum = (pick: (s: TeamLabelSeason) => number) => seasons.reduce((n, s) => n + pick(s), 0)
   return {
     seasons,
-    gamesScanned: games.length,
+    labelsWrongTotal: sum(s => s.labelsWrong),
+    teamColumnsWrongTotal: sum(s => s.teamColumnsWrong),
+    uncoveredTotal: sum(s => s.uncovered),
+    resolvedByNameTotal: sum(s => s.resolvedByName),
+    exceptionsTotal: sum(s => s.exceptions),
+    nonLeagueTotal: sum(s => s.nonLeague),
     rowsChanged: updates.length,
     cellsChanged,
-    perSeason,
-    skippedUncovered,
-    dryRun,
+    dryRun: !apply,
   }
 }
+
+/** Diagnose without writing. */
+export const checkTeamLabels = (supabase: any) => scanTeamLabels(supabase, false)
+
+/** Repair every season in one pass. */
+export const repairTeamLabels = (supabase: any, dryRun: boolean) => scanTeamLabels(supabase, !dryRun)

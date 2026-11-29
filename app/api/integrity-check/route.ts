@@ -165,20 +165,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 })
   }
 
-  const seasons: number[] = Array.isArray(body.seasons) ? body.seasons.map(Number).filter(Number.isFinite) : []
-  const reason: string = typeof body.reason === 'string' ? body.reason.trim() : ''
   const dryRun = body.dryRun !== false
 
-  if (seasons.length === 0) {
-    return NextResponse.json({ error: 'Pick at least one season' }, { status: 400 })
-  }
-  // An unexplained edit is exactly what the provenance table exists to prevent.
-  if (!dryRun && reason.length < 10) {
-    return NextResponse.json({ error: 'A reason of at least 10 characters is required to apply changes' }, { status: 400 })
-  }
-
   try {
-    const result = await repairTeamLabels(supabase, seasons, dryRun)
+    const result = await repairTeamLabels(supabase, dryRun)
 
     // The top-picks cache attributes a pick to the team whose players carry
     // the picking team's code, so it is wrong wherever the labels were. Leaving
@@ -196,20 +186,46 @@ export async function POST(request: Request) {
       }
     }
 
+    // One provenance row per season, so the history says what was wrong with
+    // that season specifically rather than burying it in a single total. The
+    // batch_id ties them together as one run.
     if (!dryRun && result.cellsChanged > 0) {
-      const sorted = [...seasons].sort((a, b) => a - b)
-      const { error: provenanceError } = await supabase.from('data_provenance').insert({
-        batch_id: `team-label-repair-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+      const batchId = `team-label-repair-${new Date().toISOString().replace(/[:.]/g, '-')}`
+      const touched = result.seasons.filter(s => s.rowsChanged > 0)
+      const rows = touched.map(season => ({
+        batch_id: batchId,
         category: 'repair-team-labels',
         entity: 'games',
-        season_range: sorted.length === 1 ? String(sorted[0]) : `${sorted[0]}-${sorted[sorted.length - 1]}`,
-        description: `Rewrote games.player_N_team for ${result.cellsChanged} cells across ${result.rowsChanged} games.`,
-        transformation_rule: 'games.player_N_team := player_match_participation.team, matched on (match_key, player_name). Cells with no participation row are left untouched.',
-        reason,
+        season_range: String(season.season),
+        description: `Season ${season.season}: ${season.problem}`,
+        transformation_rule:
+          'games.player_N_team := player_match_participation.team, matched on (match_key, player_name). '
+          + 'games.home_team / away_team := the short codes for that match, taken from the last two match_key '
+          + 'segments when they agree with the roster, otherwise from the long names in those columns resolved '
+          + 'against codes learned from matches that do agree. Only matches with exactly two rostered teams are '
+          + 'touched; cells with no roster row are left as imported.',
+        reason:
+          'games.player_N_team was imported inverted for whole seasons (home players labelled with the away code '
+          + 'and vice versa), and early seasons stored long team names in home_team / away_team where every other '
+          + 'season stores the short code. Both break anything that compares the two, including the top-picks '
+          + 'cache. Rebuilt from the league lineups in player_match_participation; the unedited import remains in '
+          + 'mnp_reference_games.',
         source: 'player_match_participation',
-        rows_affected: result.rowsChanged,
-        details: { seasons: sorted, perSeason: result.perSeason, cellsChanged: result.cellsChanged, skippedUncovered: result.skippedUncovered, appliedBy: actor, topPicksCacheRebuilt: cacheRebuilt },
-      })
+        rows_affected: season.rowsChanged,
+        details: {
+          season: season.season,
+          games: season.games,
+          labelsWrong: season.labelsWrong,
+          teamColumnsWrong: season.teamColumnsWrong,
+          uncovered: season.uncovered,
+          resolvedByName: season.resolvedByName,
+          exceptions: season.exceptions,
+          nonLeague: season.nonLeague,
+          appliedBy: actor,
+          topPicksCacheRebuilt: cacheRebuilt,
+        },
+      }))
+      const { error: provenanceError } = await supabase.from('data_provenance').insert(rows)
       if (provenanceError) {
         // The edit is only legitimate if it is recorded; say so loudly.
         console.error('[integrity] provenance insert failed:', provenanceError)
