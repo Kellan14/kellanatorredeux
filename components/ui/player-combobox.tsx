@@ -47,16 +47,37 @@ export function PlayerCombobox({
       .slice(0, 50) // Limit results for performance
   }, [players, search, getOptionLabel])
 
-  // Handle click outside to close
+  // Handle click/tap outside to close. touchstart is needed on iOS, which
+  // doesn't fire mousedown when tapping non-clickable page areas.
   React.useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
+    const handleClickOutside = (event: MouseEvent | TouchEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setOpen(false)
       }
     }
     document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
+    document.addEventListener('touchstart', handleClickOutside)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+      document.removeEventListener('touchstart', handleClickOutside)
+    }
   }, [])
+
+  // iOS Safari doesn't focus a tapped <button>, so the input's blur arrives
+  // with relatedTarget = null and closing immediately unmounts the list
+  // before the option's click fires — selecting a name did nothing on iPhone.
+  // Close on blur only after the tap has had a chance to land.
+  const blurTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  React.useEffect(() => () => {
+    if (blurTimer.current) clearTimeout(blurTimer.current)
+  }, [])
+  const handleContainerBlur = (e: React.FocusEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+    if (blurTimer.current) clearTimeout(blurTimer.current)
+    blurTimer.current = setTimeout(() => {
+      if (!containerRef.current?.contains(document.activeElement)) setOpen(false)
+    }, 200)
+  }
 
   // When value changes externally, update search display
   React.useEffect(() => {
@@ -106,9 +127,7 @@ export function PlayerCombobox({
   }
 
   return (
-    <div ref={containerRef} className="relative" onBlur={e => {
-      if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false)
-    }}>
+    <div ref={containerRef} className="relative" onBlur={handleContainerBlur}>
       <div className="relative">
         <Input
           ref={inputRef}
@@ -170,6 +189,8 @@ export function PlayerCombobox({
                 <button
                   key={player}
                   type="button"
+                  // Keep focus in the input so tapping an option doesn't blur it first.
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => !isDisabled && handleSelect(player)}
                   disabled={isDisabled}
                   className={cn(
