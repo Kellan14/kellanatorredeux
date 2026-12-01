@@ -47,36 +47,35 @@ export function PlayerCombobox({
       .slice(0, 50) // Limit results for performance
   }, [players, search, getOptionLabel])
 
-  // Handle click/tap outside to close. touchstart is needed on iOS, which
-  // doesn't fire mousedown when tapping non-clickable page areas.
+  // Close when the press lands outside. pointerdown covers mouse and touch in
+  // one listener, where mousedown alone misses taps on non-clickable areas of
+  // an iOS page. This is now the only thing that closes the list on an outside
+  // press -- see handleContainerBlur below.
   React.useEffect(() => {
-    const handleClickOutside = (event: MouseEvent | TouchEvent) => {
+    const handlePressOutside = (event: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setOpen(false)
       }
     }
-    document.addEventListener('mousedown', handleClickOutside)
-    document.addEventListener('touchstart', handleClickOutside)
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside)
-      document.removeEventListener('touchstart', handleClickOutside)
-    }
+    document.addEventListener('pointerdown', handlePressOutside)
+    return () => document.removeEventListener('pointerdown', handlePressOutside)
   }, [])
 
-  // iOS Safari doesn't focus a tapped <button>, so the input's blur arrives
-  // with relatedTarget = null and closing immediately unmounts the list
-  // before the option's click fires — selecting a name did nothing on iPhone.
-  // Close on blur only after the tap has had a chance to land.
-  const blurTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
-  React.useEffect(() => () => {
-    if (blurTimer.current) clearTimeout(blurTimer.current)
-  }, [])
+  // iOS does not focus a tapped <button>, so tapping an option blurs the input
+  // with relatedTarget = null. Closing on that unmounts the list before the
+  // tap's click can fire, and selecting a name does nothing on an iPhone.
+  //
+  // A delay here cannot fix it, only hide it: iOS defers a tap's synthetic
+  // click by up to ~350ms while it watches for a double-tap, so any timer
+  // short enough to feel responsive is also short enough to lose the race.
+  // So blur closes the list only when focus actually moved somewhere else;
+  // a null relatedTarget is left alone, and an outside tap is closed by the
+  // pointerdown listener above, which already ignores taps inside the
+  // container. Deterministic, with no timer to tune.
   const handleContainerBlur = (e: React.FocusEvent<HTMLDivElement>) => {
-    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
-    if (blurTimer.current) clearTimeout(blurTimer.current)
-    blurTimer.current = setTimeout(() => {
-      if (!containerRef.current?.contains(document.activeElement)) setOpen(false)
-    }, 200)
+    if (!e.relatedTarget) return
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return
+    setOpen(false)
   }
 
   // When value changes externally, update search display
@@ -152,7 +151,7 @@ export function PlayerCombobox({
               type="button"
               variant="ghost"
               size="sm"
-              className="h-full px-2 hover:bg-transparent"
+              className="h-full touch-manipulation px-2 hover:bg-transparent"
               onClick={handleClear}
               aria-label="Clear selection"
               disabled={disabled}
@@ -164,11 +163,12 @@ export function PlayerCombobox({
             type="button"
             variant="ghost"
             size="sm"
-            className="h-full px-2 hover:bg-transparent"
+            className="h-full touch-manipulation px-2 hover:bg-transparent"
             onClick={() => {
-              if (!open && browseOnOpen) setSearch('')
-              setOpen(!open)
-              if (!open) inputRef.current?.focus()
+              const next = !open
+              if (next && browseOnOpen) setSearch('')
+              setOpen(next)
+              if (next) inputRef.current?.focus()
             }}
             aria-label="Toggle options"
             aria-expanded={open}
@@ -194,7 +194,7 @@ export function PlayerCombobox({
                   onClick={() => !isDisabled && handleSelect(player)}
                   disabled={isDisabled}
                   className={cn(
-                    'relative flex w-full cursor-pointer select-none items-center rounded-sm py-2 px-3 text-sm outline-none',
+                    'relative flex w-full min-h-11 touch-manipulation cursor-pointer select-none items-center rounded-sm px-3 py-2 text-left text-sm outline-none',
                     isSelected && 'bg-accent',
                     isDisabled && 'cursor-not-allowed opacity-50',
                     !isDisabled && !isSelected && 'hover:bg-accent hover:text-accent-foreground'
