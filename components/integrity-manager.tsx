@@ -61,6 +61,25 @@ interface TeamLabelResult {
   dryRun: boolean
 }
 
+interface RosterSideSeason {
+  season: number
+  checked: number
+  wrong: number
+  uncorroborated: number
+  rowsChanged: number
+  problem: string
+}
+
+interface RosterSideResult {
+  seasons: RosterSideSeason[]
+  checkedTotal: number
+  wrongTotal: number
+  uncorroboratedTotal: number
+  unusableGames: number
+  rowsChanged: number
+  dryRun: boolean
+}
+
 interface ProvenanceEntry {
   batch_id: string
   applied_at: string
@@ -87,6 +106,10 @@ export function IntegrityManager({ open, onOpenChange }: Props) {
   const [teamLabels, setTeamLabels] = useState<TeamLabelResult | null>(null)
   const [checkingLabels, setCheckingLabels] = useState(false)
   const [repairBusy, setRepairBusy] = useState(false)
+  const [rosterSides, setRosterSides] = useState<RosterSideResult | null>(null)
+  const [checkingRoster, setCheckingRoster] = useState(false)
+  const [rosterBusy, setRosterBusy] = useState(false)
+  const [rosterNote, setRosterNote] = useState<string | null>(null)
   const [repairNote, setRepairNote] = useState<string | null>(null)
 
   useEffect(() => {
@@ -144,6 +167,61 @@ export function IntegrityManager({ open, onOpenChange }: Props) {
       alert('Team label check failed. Check console.')
     } finally {
       setCheckingLabels(false)
+    }
+  }
+
+  const runRosterCheck = async () => {
+    setCheckingRoster(true)
+    setRosterNote(null)
+    try {
+      const res = await authFetch('/api/integrity-check?rosterSides=true')
+      const data = await res.json()
+      if (!res.ok) {
+        alert(`Error: ${data.error || res.statusText}`)
+        return
+      }
+      setRosterSides(data.rosterSides || null)
+    } catch (e) {
+      console.error('Roster-side check failed:', e)
+      alert('Roster-side check failed. Check console.')
+    } finally {
+      setCheckingRoster(false)
+    }
+  }
+
+  const runRosterRepair = async (dryRun: boolean) => {
+    setRosterBusy(true)
+    setRosterNote(null)
+    try {
+      const res = await authFetch('/api/integrity-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'fix-roster-sides', dryRun }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        setRosterNote(data.error || res.statusText)
+        return
+      }
+      const r = data.result as RosterSideResult
+      setRosterNote(
+        `${dryRun ? 'Dry run' : 'Applied'}: ${r.wrongTotal} roster rows`
+        + (r.uncorroboratedTotal ? `, ${r.uncorroboratedTotal} left alone as uncorroborated` : '')
+        + (dryRun
+          ? '. Nothing written.'
+          : `. ${data.labelCellsRewritten} team-label cells in games updated to match`
+            + `${data.cacheRebuilt ? ', picks cache rebuilt' : ''}. Recorded in the change history below.`)
+      )
+      setRosterSides(r)
+      if (!dryRun) {
+        await loadReport()
+        await runRosterCheck()
+      }
+    } catch (e) {
+      console.error('Roster-side repair failed:', e)
+      setRosterNote('Roster-side repair failed. Check console.')
+    } finally {
+      setRosterBusy(false)
     }
   }
 
@@ -373,6 +451,81 @@ export function IntegrityManager({ open, onOpenChange }: Props) {
                   </Button>
                 </div>
                 {repairNote && <p className="text-xs font-medium">{repairNote}</p>}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Roster sides: which team a player actually played for in a match */}
+        <div className="mt-6 border-t pt-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold">Roster sides</h3>
+              <p className="text-xs text-muted-foreground">
+                player_match_participation against the slot the player sat in in mnp_reference_games.
+                Catches players attributed to their opponent, which makes them look like they played
+                for a team they were never on. Runs upstream of the team labels below.
+              </p>
+            </div>
+            <Button onClick={runRosterCheck} disabled={checkingRoster} variant="outline" size="sm">
+              {checkingRoster ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              <span className="ml-2">Check</span>
+            </Button>
+          </div>
+
+          {rosterSides && (
+            <>
+              <div className="grid grid-cols-3 gap-2">
+                {stat('Rows checked', rosterSides.checkedTotal)}
+                {stat('Wrong side', rosterSides.wrongTotal, true)}
+                {stat('Uncorroborated', rosterSides.uncorroboratedTotal)}
+              </div>
+
+              {rosterSides.seasons.some((row) => row.wrong || row.uncorroborated) ? (
+                <ScrollArea className="max-h-[200px] border rounded-lg">
+                  <table className="w-full text-xs">
+                    <thead className="sticky top-0 bg-background">
+                      <tr className="border-b">
+                        <th className="text-left p-2">Season</th>
+                        <th className="text-right p-2">Wrong side</th>
+                        <th className="text-left p-2">What needed fixing</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rosterSides.seasons.filter((row) => row.wrong || row.uncorroborated).map((row) => (
+                        <tr key={row.season} className={`border-b ${row.wrong > 0 ? 'bg-red-500/5' : ''}`}>
+                          <td className="p-2 font-medium align-top">S{row.season}</td>
+                          <td className="p-2 text-right align-top">{row.wrong || ''}</td>
+                          <td className="p-2 text-muted-foreground">{row.problem}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </ScrollArea>
+              ) : (
+                <p className="text-xs text-muted-foreground">Every checked row is on the right side.</p>
+              )}
+
+              <div className="rounded-lg border p-3 space-y-2">
+                <div className="text-sm font-medium">Repair roster sides</div>
+                <p className="text-xs text-muted-foreground">
+                  Rewrites the team on those roster rows, then carries the change into
+                  games.player_N_team and rebuilds the top-picks cache, since both are derived from
+                  it. Substitutes are skipped, because a sub legitimately plays for a team they are
+                  not on, and a disagreement the player&apos;s own season does not corroborate is
+                  reported rather than changed. Writes one change-history entry per season.
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button size="sm" variant="outline" disabled={rosterBusy} onClick={() => runRosterRepair(true)}>
+                    {rosterBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                    <span className={rosterBusy ? 'ml-2' : ''}>Dry run</span>
+                  </Button>
+                  <Button size="sm" className="bg-red-600 hover:bg-red-700"
+                    disabled={rosterBusy} onClick={() => runRosterRepair(false)}>
+                    Repair sides
+                  </Button>
+                </div>
+                {rosterNote && <p className="text-xs font-medium">{rosterNote}</p>}
               </div>
             </>
           )}

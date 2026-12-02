@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { getSessionUser, isAdminUser } from '@/lib/auth'
-import { healEdits, checkCoverage, getDbSeasons, checkTeamLabels, repairTeamLabels } from '@/lib/integrity'
+import { healEdits, checkCoverage, getDbSeasons, checkTeamLabels, repairTeamLabels, checkRosterSides, repairRosterSides } from '@/lib/integrity'
 import { invalidateAssignmentHistory } from '@/lib/strategy/assignment-history-revision'
 import { fetchAllPickSourceGames, rebuildTeamPicksCache } from '@/lib/top-picks-cache'
 
@@ -53,6 +53,18 @@ export async function GET(request: Request) {
     }
     const teamLabels = await checkTeamLabels(supabase)
     return NextResponse.json({ teamLabels })
+  }
+
+  // Roster-side diagnosis on demand. Read-only, and like the team-label scan
+  // it reads whole tables, so it is not folded into the badge read either.
+  if (searchParams.get('rosterSides') === 'true') {
+    const user = await getSessionUser(request)
+    if ((!user || !isAdminUser(user)) && process.env.CRON_SECRET) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+    const rosterSides = await checkRosterSides(supabase)
+    // The corrections list is for the repair itself, not the UI's summary.
+    return NextResponse.json({ rosterSides: { ...rosterSides, corrections: [] } })
   }
 
   // Authorize a run: cron secret header OR admin session.
@@ -161,11 +173,85 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
   }
 
-  if (body?.action !== 'fix-team-labels') {
+  const action = body?.action
+  if (action !== 'fix-team-labels' && action !== 'fix-roster-sides') {
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 })
   }
 
   const dryRun = body.dryRun !== false
+
+  // Roster sides sit upstream of the team labels: games.player_N_team is
+  // derived from player_match_participation, so a roster row on the wrong side
+  // of a match becomes a wrong label in games. Correct the roster first, then
+  // let the label repair carry it into games.
+  if (action === 'fix-roster-sides') {
+    try {
+      const result = await repairRosterSides(supabase, dryRun)
+
+      let labels: Awaited<ReturnType<typeof repairTeamLabels>> | null = null
+      let cacheRebuilt = false
+      if (!dryRun && result.rowsChanged > 0) {
+        labels = await repairTeamLabels(supabase, false)
+        try {
+          const games = await fetchAllPickSourceGames(supabase)
+          await rebuildTeamPicksCache(supabase, games)
+          cacheRebuilt = true
+          invalidateAssignmentHistory()
+        } catch (e) {
+          console.error('[integrity] picks cache rebuild failed after roster repair:', e)
+        }
+
+        const batchId = `roster-side-repair-${new Date().toISOString().replace(/[:.]/g, '-')}`
+        const rows = result.seasons.filter(s => s.rowsChanged > 0).map(season => ({
+          batch_id: batchId,
+          category: 'repair-roster-sides',
+          entity: 'player_match_participation',
+          season_range: String(season.season),
+          description: `Season ${season.season}: ${season.problem}`,
+          transformation_rule:
+            "player_match_participation.team := the team implied by the player's slot in "
+            + 'mnp_reference_games. Legacy rounds are R1/R4 doubles and R2/R3 singles, the away team '
+            + 'picks R1/R3 and the home team picks R2/R4, and the reference lists the picking side in '
+            + 'the odd slots. The match_key is only trusted when both codes it yields are teams that '
+            + 'actually played, which excludes keys naming a renamed code and intra-club "civil war" '
+            + "keys. Substitutes are skipped, and a correction is only applied when the player's other "
+            + 'matches that season (at least 4) agree with it.',
+          reason:
+            'Some legacy matches attributed players to their opponent, which made them appear on a team '
+            + 'they were never on, and left lopsided rosters, since the players moved to one side '
+            + 'without leaving the other. Corrected from the slot ordering in mnp_reference_games, '
+            + 'which is the unedited original and is preserved.',
+          source: 'mnp_reference_games',
+          rows_affected: season.rowsChanged,
+          details: {
+            season: season.season,
+            checked: season.checked,
+            wrong: season.wrong,
+            uncorroborated: season.uncorroborated,
+            corrections: result.corrections.filter(c => c.season === season.season),
+            appliedBy: actor,
+            teamLabelCellsRewritten: labels?.cellsChanged ?? 0,
+            topPicksCacheRebuilt: cacheRebuilt,
+          },
+        }))
+        const { error: provenanceError } = await supabase.from('data_provenance').insert(rows)
+        if (provenanceError) {
+          console.error('[integrity] provenance insert failed:', provenanceError)
+          return NextResponse.json({ error: 'Changes applied but the provenance record failed to save', result }, { status: 500 })
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        result: { ...result, corrections: dryRun ? result.corrections.slice(0, 200) : [] },
+        labelCellsRewritten: labels?.cellsChanged ?? 0,
+        cacheRebuilt,
+      })
+    } catch (error) {
+      console.error('[integrity] roster-side repair failed:', error)
+      return NextResponse.json({ error: 'Roster-side repair failed' }, { status: 500 })
+    }
+  }
 
   try {
     const result = await repairTeamLabels(supabase, dryRun)

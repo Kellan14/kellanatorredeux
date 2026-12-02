@@ -480,3 +480,254 @@ export const checkTeamLabels = (supabase: any) => scanTeamLabels(supabase, false
 
 /** Repair every season in one pass. */
 export const repairTeamLabels = (supabase: any, dryRun: boolean) => scanTeamLabels(supabase, !dryRun)
+
+// ---------------------------------------------------------------------------
+// Which side of a match a player was on
+// ---------------------------------------------------------------------------
+
+export interface RosterSideSeason {
+  season: number
+  /** Rows checked against a reference slot. */
+  checked: number
+  /** Rows corrected: the stored team contradicted the slot the player sat in. */
+  wrong: number
+  /** Contradictions left alone because the player's own season did not corroborate them. */
+  uncorroborated: number
+  rowsChanged: number
+  problem: string
+}
+
+export interface RosterSideCorrection {
+  id: number
+  season: number
+  match_key: string
+  player_name: string
+  from: string
+  to: string
+}
+
+export interface RosterSideResult {
+  seasons: RosterSideSeason[]
+  checkedTotal: number
+  wrongTotal: number
+  uncorroboratedTotal: number
+  /** Reference games whose match_key codes are not the teams that played. */
+  unusableGames: number
+  corrections: RosterSideCorrection[]
+  rowsChanged: number
+  dryRun: boolean
+}
+
+interface ReferenceGame {
+  season: number
+  match_key: string
+  round_number: number | null
+  [slot: string]: any
+}
+
+interface ParticipationRow {
+  id: number
+  player_name: string
+  team: string | null
+  season: number
+  match_key: string
+  is_sub: boolean | null
+}
+
+/** The reference annotates a fill-in as "Name (sub)"; the roster stores the flag. */
+const stripSubMarker = (value: string | null) => String(value || '').replace(/\s*\(sub\)\s*$/i, '').trim()
+
+/**
+ * Which team a reference slot belongs to.
+ *
+ * Legacy seasons run R1/R4 doubles and R2/R3 singles, the away team picks R1
+ * and R3 and the home team picks R2 and R4, and the reference lists the
+ * picking side in the odd slots. So the slot a player sits in says which side
+ * they played for. R5 is a tiebreaker whose slot ordering was never
+ * established, so it is not used here.
+ */
+function slotTeam(round: number, slot: number, away: string, home: string): string {
+  const picking = round === 1 || round === 3 ? away : home
+  const responding = picking === away ? home : away
+  return slot % 2 === 1 ? picking : responding
+}
+
+/**
+ * Finds roster rows that put a player on the wrong side of a match.
+ *
+ * `player_match_participation` is what every team-facing number is built from,
+ * including games.player_N_team. Some legacy matches had players attributed to
+ * their opponent, which shows up as a player appearing to have played for a
+ * team they were never on -- and as a lopsided roster, since the players move
+ * to one side without leaving the other.
+ *
+ * Three guards keep this from inventing corrections:
+ *
+ *  - The match_key is only trusted when both codes it yields are teams that
+ *    actually played. That drops the matches whose key names a since-renamed
+ *    code (the keys saying TND where the roster says TDY) and the intra-club
+ *    "civil war" keys, whose last two segments are not team codes at all.
+ *  - Substitutes are skipped. A sub legitimately plays for a team they are not
+ *    on, so a disagreement there is expected rather than wrong.
+ *  - A correction is only applied when the player's own other matches that
+ *    season agree with it. A disagreement the player's season does not
+ *    corroborate is reported instead, because a genuine mid-season move looks
+ *    the same from inside one match.
+ */
+export async function scanRosterSides(supabase: any, apply: boolean): Promise<RosterSideResult> {
+  const reference = await fetchAllRecords<ReferenceGame>(
+    () => supabase.from('mnp_reference_games')
+      .select('season, match_key, round_number, p1_name, p2_name, p3_name, p4_name')
+  )
+  const rows = await fetchAllRecords<ParticipationRow>(
+    () => supabase.from('player_match_participation')
+      .select('id, player_name, team, season, match_key, is_sub')
+  )
+
+  // The codes that actually took part, per match.
+  const rosterOf = new Map<string, Set<string>>()
+  for (const row of rows) {
+    if (!row.team) continue
+    let set = rosterOf.get(row.match_key)
+    if (!set) { set = new Set(); rosterOf.set(row.match_key, set) }
+    set.add(row.team)
+  }
+
+  // (match_key|player) -> the team(s) their slots imply.
+  const implied = new Map<string, Set<string>>()
+  let unusableGames = 0
+  for (const game of reference) {
+    const codes = codesFromMatchKey(game.match_key)
+    const roster = rosterOf.get(game.match_key)
+    if (!codes || !roster || roster.size !== 2 || !roster.has(codes.away) || !roster.has(codes.home)) {
+      unusableGames += 1
+      continue
+    }
+    const round = game.round_number
+    if (round == null || round < 1 || round > 4) continue
+    for (const slot of SLOTS) {
+      const name = stripSubMarker(game[`p${slot}_name`])
+      if (!name) continue
+      const key = `${game.match_key}|${name}`
+      let set = implied.get(key)
+      if (!set) { set = new Set(); implied.set(key, set) }
+      set.add(slotTeam(round, slot, codes.away, codes.home))
+    }
+  }
+
+  const bySeasonRows = new Map<number, ParticipationRow[]>()
+  for (const row of rows) {
+    let list = bySeasonRows.get(row.season)
+    if (!list) { list = []; bySeasonRows.set(row.season, list) }
+    list.push(row)
+  }
+
+  // A player's team that season, with the match under test left out so the
+  // row being judged cannot vote for itself.
+  const dominantCache = new Map<string, Map<string, { team: string; count: number }>>()
+  const dominantFor = (season: number, exclude: string) => {
+    const cacheKey = `${season}|${exclude}`
+    const cached = dominantCache.get(cacheKey)
+    if (cached) return cached
+    const votes = new Map<string, Map<string, number>>()
+    for (const row of bySeasonRows.get(season) ?? []) {
+      if (row.match_key === exclude || !row.team) continue
+      let inner = votes.get(row.player_name)
+      if (!inner) { inner = new Map(); votes.set(row.player_name, inner) }
+      inner.set(row.team, (inner.get(row.team) ?? 0) + 1)
+    }
+    const out = new Map<string, { team: string; count: number }>()
+    for (const [name, inner] of Array.from(votes.entries())) {
+      const best = Array.from(inner.entries()).sort((a, b) => b[1] - a[1])[0]
+      if (best) out.set(name, { team: best[0], count: best[1] })
+    }
+    dominantCache.set(cacheKey, out)
+    return out
+  }
+
+  const MIN_CORROBORATION = 4
+  const bySeason = new Map<number, RosterSideSeason>()
+  const corrections: RosterSideCorrection[] = []
+
+  for (const row of rows) {
+    if (!row.team) continue
+    const set = implied.get(`${row.match_key}|${row.player_name}`)
+    if (!set || set.size !== 1) continue
+
+    let season = bySeason.get(row.season)
+    if (!season) {
+      season = { season: row.season, checked: 0, wrong: 0, uncorroborated: 0, rowsChanged: 0, problem: '' }
+      bySeason.set(row.season, season)
+    }
+    season.checked += 1
+
+    const want = Array.from(set)[0]
+    if (want === row.team) continue
+    if (row.is_sub) continue
+
+    const dominant = dominantFor(row.season, row.match_key).get(row.player_name)
+    if (!dominant || dominant.count < MIN_CORROBORATION || dominant.team !== want) {
+      season.uncorroborated += 1
+      continue
+    }
+    season.wrong += 1
+    season.rowsChanged += 1
+    corrections.push({
+      id: row.id,
+      season: row.season,
+      match_key: row.match_key,
+      player_name: row.player_name,
+      from: row.team,
+      to: want,
+    })
+  }
+
+  if (apply) {
+    const BATCH = 20
+    for (let index = 0; index < corrections.length; index += BATCH) {
+      const slice = corrections.slice(index, index + BATCH)
+      const results = await Promise.all(slice.map(correction =>
+        supabase.from('player_match_participation').update({ team: correction.to }).eq('id', correction.id)
+      ))
+      for (const result of results) {
+        if (result?.error) throw new Error(`participation update failed: ${result.error.message}`)
+      }
+    }
+  } else {
+    for (const season of Array.from(bySeason.values())) season.rowsChanged = 0
+  }
+
+  const seasons = Array.from(bySeason.values()).sort((a, b) => a.season - b.season)
+  for (const season of seasons) {
+    const matches = new Set(corrections.filter(c => c.season === season.season).map(c => c.match_key))
+    if (!season.wrong) {
+      season.problem = season.uncorroborated
+        ? `Nothing corrected. ${season.uncorroborated} rows disagree with their slot but the player's season does not corroborate a change.`
+        : 'Nothing wrong.'
+      continue
+    }
+    season.problem = `${season.wrong} roster rows put a player on their opponent's side across ${matches.size} `
+      + `${matches.size === 1 ? 'match' : 'matches'}, so those players looked like they had played for a team they were never on.`
+    if (season.uncorroborated) {
+      season.problem += ` ${season.uncorroborated} further disagreements were left alone as uncorroborated.`
+    }
+  }
+
+  const sum = (pick: (s: RosterSideSeason) => number) => seasons.reduce((n, s) => n + pick(s), 0)
+  return {
+    seasons,
+    checkedTotal: sum(s => s.checked),
+    wrongTotal: sum(s => s.wrong),
+    uncorroboratedTotal: sum(s => s.uncorroborated),
+    unusableGames,
+    corrections,
+    rowsChanged: apply ? corrections.length : 0,
+    dryRun: !apply,
+  }
+}
+
+/** Diagnose without writing. */
+export const checkRosterSides = (supabase: any) => scanRosterSides(supabase, false)
+
+/** Correct the roster rows. */
+export const repairRosterSides = (supabase: any, dryRun: boolean) => scanRosterSides(supabase, !dryRun)
