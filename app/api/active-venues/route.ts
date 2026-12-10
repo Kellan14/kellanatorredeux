@@ -4,7 +4,8 @@ import { NextResponse } from 'next/server'
 import { fetchMNPText } from '@/lib/fetch-mnp-text'
 import { fetchMNPData } from '@/lib/fetch-mnp-data'
 import { createClient } from '@supabase/supabase-js'
-import { applyVenueMachineListOverrides } from '@/lib/venue-machine-lists'
+import { applyVenueMachineList, getVenueMachineLists } from '@/lib/venue-machine-lists'
+import { getMachineCanon, resolveWithIndex } from '@/lib/machines-canon'
 import { requireAdmin } from '@/lib/auth'
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
@@ -43,7 +44,11 @@ export async function GET() {
     const csvKeys = parseVenuesCsvKeys(csvText)
 
     // 2. Fetch full venues.json for machine lists and metadata
-    const venuesObj = await fetchMNPData('venues.json')
+    const [venuesObj, lists, canon] = await Promise.all([
+      fetchMNPData('venues.json'),
+      getVenueMachineLists(),
+      getMachineCanon().catch(() => null),
+    ])
 
     // 3. Fetch overrides from Supabase (stored by venue name from venues.json)
     const supabase = createClient(supabaseUrl, supabaseServiceKey)
@@ -64,13 +69,14 @@ export async function GET() {
     // 4. Filter venues.json by CSV keys, then apply overrides
     const venueArray = Object.values(venuesObj)
       .filter((v: any) => v.name !== 'No Available Venue')
-    const venuesWithMachines = await Promise.all(venueArray.map(async (v: any) => ({
+    const venuesWithMachines = venueArray.map((v: any) => ({
       key: v.key,
       name: v.name,
       address: v.address || '',
       neighborhood: v.neighborhood || '',
-      machines: await applyVenueMachineListOverrides(v.name, v.machines || [])
-    })))
+      machines: applyVenueMachineList(v.name, v.machines || [], lists,
+        raw => canon ? resolveWithIndex(canon, raw) ?? raw : raw)
+    }))
     const venues = venuesWithMachines
       .filter((v: any) => {
         // Removed by user override

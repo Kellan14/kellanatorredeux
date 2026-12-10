@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabase, fetchAllRecords } from '@/lib/supabase'
 import { fetchMNPData } from '@/lib/fetch-mnp-data'
-import { applyVenueMachineListOverrides } from '@/lib/venue-machine-lists'
+import { applyVenueMachineList, getVenueMachineLists } from '@/lib/venue-machine-lists'
+import { venuesMatch } from '@/lib/venue-mappings'
+import { getMachineCanon, resolveWithIndex } from '@/lib/machines-canon'
 import { getScoreLimits, isScoreValid } from '@/lib/score-limits'
 
 export const dynamic = 'force-dynamic'
@@ -63,16 +65,18 @@ export async function GET(request: NextRequest) {
 
     // 1. Resolve each venue's current machine list (with the same overrides
     //    /api/venues applies). Intersect to find shared machines.
-    const venuesObj = await fetchMNPData('venues.json')
+    const [venuesObj, overrides, canon] = await Promise.all([
+      fetchMNPData('venues.json'),
+      getVenueMachineLists(),
+      getMachineCanon().catch(() => null),
+    ])
     const allVenues = Object.values(venuesObj as Record<string, any>)
-    const venueMachineLists = await Promise.all(
-      venues.map(async (name) => {
-        const v = allVenues.find((x: any) => x.name === name)
-        const raw = v?.machines || []
-        const machines = await applyVenueMachineListOverrides(name, raw)
-        return { name, machines }
-      })
-    )
+    const venueMachineLists = venues.map(name => {
+      const v = allVenues.find(x => venuesMatch(x.name, name))
+      const machines = applyVenueMachineList(name, v?.machines || [], overrides,
+        raw => canon ? resolveWithIndex(canon, raw) ?? raw : raw)
+      return { name, machines }
+    })
 
     // Intersect machine lists, case-insensitive. Use the casing from the
     // first venue's list as the canonical name for downstream queries.

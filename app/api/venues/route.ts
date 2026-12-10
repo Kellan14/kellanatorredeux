@@ -7,9 +7,11 @@ import { fetchMNPText } from '@/lib/fetch-mnp-text';
 import { parseLineupVenueKeys } from '@/lib/player-pops-inventory';
 import { supabase, fetchAllRecords } from '@/lib/supabase';
 import { standardizeVenueName } from '@/lib/venue-mappings';
-import { applyVenueMachineListOverrides } from '@/lib/venue-machine-lists';
+import { applyVenueMachineList, getVenueMachineLists } from '@/lib/venue-machine-lists';
 import bundledVenues from '@/mnp-data-archive/venues.json';
 import { getMachineCanon, resolveWithIndex } from '@/lib/machines-canon';
+
+type ArchiveVenue = { key: string; name: string; machines?: string[]; address?: string; neighborhood?: string }
 
 export async function GET(request: Request) {
   try {
@@ -27,27 +29,25 @@ export async function GET(request: Request) {
     // Local development, venue play, and the picker must not become unusable
     // just because GitHub is unavailable. The repository snapshot is the same
     // shape as the remote archive and is refreshed with the rest of MNP data.
-    let venuesObj: typeof bundledVenues
+    let venuesObj: Record<string, ArchiveVenue>
     try {
-      venuesObj = await fetchMNPData('venues.json') as typeof bundledVenues
+      venuesObj = await fetchMNPData('venues.json') as Record<string, ArchiveVenue>
     } catch (error) {
       console.warn('Remote venues unavailable; using bundled MNP snapshot:', error)
       venuesObj = bundledVenues
     }
 
-    const machineCanon = await getMachineCanon().catch(() => null)
+    const [machineCanon, lists] = await Promise.all([getMachineCanon().catch(() => null), getVenueMachineLists()])
     // Convert to array and sort by name
     const venueArray = Object.values(venuesObj)
-      .filter((v: any) => v.name !== 'No Available Venue') // Filter out NAV
-    let venues = await Promise.all(venueArray.map(async (v: any) => ({
+      .filter(v => v.name !== 'No Available Venue') // Filter out NAV
+    let venues = venueArray.map(v => ({
       key: v.key,
       name: v.name,
       address: v.address || '',
       neighborhood: v.neighborhood || '',
-      machines: await applyVenueMachineListOverrides(v.name, v.machines || [])
-    })))
-    if (machineCanon) venues = venues.map(venue => ({ ...venue,
-      machines: Array.from(new Set(venue.machines.map((raw: string) => resolveWithIndex(machineCanon,raw) ?? raw)))
+      machines: applyVenueMachineList(v.name, v.machines || [], lists,
+        raw => machineCanon ? resolveWithIndex(machineCanon, raw) ?? raw : raw)
     }))
     venues.sort((a: any, b: any) => a.name.localeCompare(b.name));
 

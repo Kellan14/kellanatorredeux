@@ -39,7 +39,7 @@ import { authFetch } from '@/lib/auth-fetch'
 import { PlayerCombobox } from '@/components/ui/player-combobox'
 import { useMachineCanon } from '@/hooks/use-machine-canon'
 import { statisticsQueryKey, statisticsResults } from '@/lib/statistics-cache'
-import { venuesMatch } from '@/lib/venue-mappings'
+import { VENUE_MACHINE_LISTS_CHANGED, venueMachineListKey, venuesMatch } from '@/lib/venue-mappings'
 
 interface Team {
   key: string
@@ -306,6 +306,32 @@ export default function StatsPage() {
     loadVenuesAndTeams()
   }, [includeHistoricalVenues])
 
+  useEffect(() => {
+    let request: AbortController | undefined
+    const refreshInventory = async (event: StorageEvent) => {
+      if (event.key !== VENUE_MACHINE_LISTS_CHANGED) return
+      request?.abort()
+      const ctrl = new AbortController()
+      request = ctrl
+      try {
+        const response = await fetch('/api/venues', { cache: 'no-store', signal: ctrl.signal })
+        if (!response.ok) return
+        const data = await response.json() as { venues: Venue[] }
+        const updated = new Map(data.venues.map(v => [v.key, v.machines]))
+        if (!ctrl.signal.aborted) {
+          setVenues(previous => previous.map(v => ({ ...v, machines: updated.get(v.key) ?? v.machines })))
+        }
+      } catch (error) {
+        if (!ctrl.signal.aborted) console.error('Could not refresh venue inventory:', error)
+      }
+    }
+    window.addEventListener('storage', refreshInventory)
+    return () => {
+      request?.abort()
+      window.removeEventListener('storage', refreshInventory)
+    }
+  }, [])
+
   // Set venue-specific defaults based on venue
   useEffect(() => {
     const isGPA = selectedVenue.toLowerCase().includes('georgetown') &&
@@ -331,7 +357,7 @@ export default function StatsPage() {
       try {
         const response = await fetch('/api/venue-machine-lists')
         const data = await response.json()
-        const venueKey = selectedVenue.toLowerCase()
+        const venueKey = venueMachineListKey(selectedVenue)
         const venueOverrides = data.lists[venueKey]
 
         const hasMods = venueOverrides && (
@@ -351,7 +377,7 @@ export default function StatsPage() {
     }
 
     checkModifications()
-  }, [selectedVenue])
+  }, [selectedVenue, venues])
 
   useEffect(() => {
     // Only load stats when venues data is available (needed for machine list)
@@ -519,7 +545,12 @@ export default function StatsPage() {
       // Get selected TWC players for filtering
       const selectedTwcPlayers = Object.keys(availablePlayers).filter(p => availablePlayers[p])
 
-      const venueMachines = allMachines ? [] : venues.find(v => v.name === selectedVenue)?.machines || []
+      const selectedInventory = venues.find(v => v.name === selectedVenue)?.machines
+      if (!allMachines && selectedInventory?.length === 0) {
+        if (!signal.aborted) setMachineStats([])
+        return
+      }
+      const venueMachines = allMachines ? [] : selectedInventory ?? []
       const params = new URLSearchParams({
         seasons: seasons.join(','),
         ...(allMachines ? { allMachines: 'true' } : { venue: selectedVenue }),
@@ -548,7 +579,14 @@ export default function StatsPage() {
       }
 
       const query = statisticsQueryKey(params)
-      const cached = includeManualScores ? undefined : statisticsResults.get<MachineStats[]>(query)
+      let cacheKey = query
+      if (!allMachines) {
+        try {
+          const inventoryRevision = localStorage.getItem(VENUE_MACHINE_LISTS_CHANGED)
+          if (inventoryRevision) cacheKey += `&inventoryRevision=${inventoryRevision}`
+        } catch { /* The machine list itself also scopes the cache key. */ }
+      }
+      const cached = includeManualScores ? undefined : statisticsResults.get<MachineStats[]>(cacheKey)
       if (cached) {
         if (!signal.aborted) setMachineStats(cached)
         return
@@ -563,7 +601,7 @@ export default function StatsPage() {
       console.log('[stats] Loaded', data.count, 'machine stats from server-side calculation')
       if (!signal.aborted) {
         const stats = data.stats || []
-        if (!includeManualScores) statisticsResults.set(query, stats)
+        if (!includeManualScores) statisticsResults.set(cacheKey, stats)
         setMachineStats(stats)
       }
     } catch (error) {

@@ -8,6 +8,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { X, Plus, Save, Loader2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { authFetch } from '@/lib/auth-fetch'
+import { VENUE_MACHINE_LISTS_CHANGED, venueMachineListKey } from '@/lib/venue-mappings'
 import {
   Select,
   SelectContent,
@@ -80,9 +81,9 @@ export function VenueMachineListManager({
 
   const loadVenueMachineLists = async () => {
     try {
-      const response = await fetch('/api/venue-machine-lists')
+      const response = await fetch('/api/venue-machine-lists', { cache: 'no-store' })
       const data = await response.json()
-      const venueOverrides = data.lists[venueName.toLowerCase()] || { included: [], excluded: [] }
+      const venueOverrides = data.lists[venueMachineListKey(venueName)] || { included: [], excluded: [] }
       setIncluded(venueOverrides.included || [])
       setExcluded(venueOverrides.excluded || [])
     } catch (error) {
@@ -134,6 +135,7 @@ export function VenueMachineListManager({
       const result = await response.json()
 
       if (response.ok && result.success) {
+        try { localStorage.setItem(VENUE_MACHINE_LISTS_CHANGED, crypto.randomUUID()) } catch { /* Storage may be unavailable. */ }
         onOpenChange(false)
         window.location.reload()
       } else {

@@ -97,3 +97,10 @@ export function venuesMatch(venue1: string | null, venue2: string | null): boole
   // Also check case-insensitive match
   return canonical1?.toLowerCase() === canonical2?.toLowerCase()
 }
+
+export function venueMachineListKey(venueName: string): string {
+  return (standardizeVenueName(venueName.trim()) ?? '').toLowerCase()
+}
+
+// A successful Options save signals other open tabs in the same browser.
+export const VENUE_MACHINE_LISTS_CHANGED = 'mnp:venue-machine-lists-changed'

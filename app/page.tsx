@@ -29,7 +29,7 @@ import {
 import { Checkbox } from '@/components/ui/checkbox'
 import { getMachineImagePath } from '@/lib/machine-images'
 import { useMachineCanon } from '@/hooks/use-machine-canon'
-import { venuesMatch } from '@/lib/venue-mappings'
+import { VENUE_MACHINE_LISTS_CHANGED, venuesMatch } from '@/lib/venue-mappings'
 import { defaultDashboardRange, changeSeasonRange, type SeasonRange } from '@/lib/dashboard-seasons'
 import { leastUniqueReplacements, type LeastUniqueResult, type LeastUniqueSet } from '@/lib/least-unique-machine-swap'
 import { LineChart as RechartsLineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Brush } from 'recharts'
@@ -299,8 +299,27 @@ function HomePageContent() {
       setViewingAsPlayer(null)
       checkUser()
     }
-    fetchNextMatch()
   }, [viewPlayerParam])
+
+  useEffect(() => {
+    let request: AbortController | undefined
+    const refresh = () => {
+      request?.abort()
+      request = new AbortController()
+      void fetchNextMatch(request.signal)
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === VENUE_MACHINE_LISTS_CHANGED) refresh()
+    }
+    refresh()
+    window.addEventListener('focus', refresh)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      request?.abort()
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
 
   useEffect(() => {
     if (opponent && opponent !== 'Loading...' && opponent !== 'Schedule unavailable' && venueMachines.length > 0) {
@@ -311,6 +330,11 @@ function HomePageContent() {
   useEffect(() => {
     if (matchSeason && playerName && venue && venue !== 'Loading...' && venueMachines.length > 0) {
       fetchPlayerPerformance()
+    } else {
+      performanceRequestId.current++
+      setPlayerPerformance(null)
+      setLoadingPerformance(false)
+      setPerformanceError(false)
     }
   }, [playerName, venue, ownPerformanceVenueSpecific, venueMachines, matchSeason, performanceRange.start, performanceRange.end])
 
@@ -338,6 +362,10 @@ function HomePageContent() {
       topPicksRangeReadyFor === opponent
     ) {
       fetchOpponentTopPicks()
+    } else {
+      topPicksRequestId.current++
+      setOpponentTopPicks([])
+      setLoadingTopPicks(false)
     }
   }, [opponent, venue, topPicksSeasonStart, topPicksSeasonEnd, topPicksRangeReadyFor, venueMachines])
 
@@ -818,17 +846,19 @@ function HomePageContent() {
     }
   }
 
-  const fetchNextMatch = async () => {
+  const fetchNextMatch = async (signal: AbortSignal) => {
     try {
       // Fetch match info and venue machine list in parallel
       const [matchResponse, venuesResponse] = await Promise.all([
-        fetch('/api/latest-twc-match'),
-        fetch('/api/venues')
+        fetch('/api/latest-twc-match', { cache: 'no-store', signal }),
+        fetch('/api/venues', { cache: 'no-store', signal })
       ])
+      if (!matchResponse.ok || !venuesResponse.ok) throw new Error('Could not refresh the next fixture and its inventory')
       const [data, venuesData] = await Promise.all([
         matchResponse.json(),
         venuesResponse.json()
       ])
+      if (signal.aborted) return
 
       if (data.opponent && data.venue) {
         setOpponent(data.opponent)
@@ -838,7 +868,8 @@ function HomePageContent() {
 
         // Set venue machines immediately
         const venueEntry = (venuesData.venues || []).find((v: { name: string }) => venuesMatch(v.name, data.venue))
-        setVenueMachines(venueEntry?.machines || [])
+        const machines: string[] = venueEntry?.machines || []
+        setVenueMachines(prev => prev.length === machines.length && prev.every((machine, index) => machine === machines[index]) ? prev : machines)
 
         // Set label based on match state
         if (data.state === 'complete') {
@@ -859,9 +890,9 @@ function HomePageContent() {
         setMatchLabel('Match Info')
       }
     } catch (error) {
+      if (signal.aborted) return
       console.error('Error fetching match data:', error)
-      setOpponent('Schedule unavailable')
-      setMatchLabel('Match Info')
+      setOpponent(prev => prev === 'Loading...' ? 'Schedule unavailable' : prev)
     }
   }
 
