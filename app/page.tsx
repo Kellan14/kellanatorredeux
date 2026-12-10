@@ -29,6 +29,7 @@ import {
 import { Checkbox } from '@/components/ui/checkbox'
 import { getMachineImagePath } from '@/lib/machine-images'
 import { useMachineCanon } from '@/hooks/use-machine-canon'
+import { venuesMatch } from '@/lib/venue-mappings'
 import { defaultDashboardRange, changeSeasonRange, type SeasonRange } from '@/lib/dashboard-seasons'
 import { leastUniqueReplacements, type LeastUniqueResult, type LeastUniqueSet } from '@/lib/least-unique-machine-swap'
 import { LineChart as RechartsLineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Brush } from 'recharts'
@@ -834,7 +835,7 @@ function HomePageContent() {
         setMatchSeason(data.season || null)
 
         // Set venue machines immediately
-        const venueEntry = (venuesData.venues || []).find((v: any) => v.name === data.venue)
+        const venueEntry = (venuesData.venues || []).find((v: { name: string }) => venuesMatch(v.name, data.venue))
         setVenueMachines(venueEntry?.machines || [])
 
         // Set label based on match state

@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server'
 import { supabase } from '@/lib/supabase'
-import { standardizeVenueName } from '@/lib/venue-mappings'
+import { fetchMNPText } from '@/lib/fetch-mnp-text'
+import { fixtureVenue, venueFromMatchesCsv, type MatchVenue } from '@/lib/scheduled-match-venue'
+import bundledVenues from '@/mnp-data-archive/venues.json'
 
 export const dynamic = 'force-dynamic';
 
@@ -19,6 +21,7 @@ interface ScheduleMatch {
   week: string
   date: string // YYYYMMDD format
   side: string // "vs" (home) or "@" (away)
+  venue?: MatchVenue
   opp: {
     key: string
     name: string
@@ -83,7 +86,7 @@ export async function GET() {
     }
 
     // Fetch venues data to map venue keys to names
-    let venuesMap: Record<string, string> = {}
+    const venuesMap: Record<string, string> = Object.fromEntries(Object.entries(bundledVenues).map(([key, venue]) => [key, venue.name]))
     try {
       const venuesResponse = await fetch(`${DATA_BASE_URL}/venues.json`, {
         next: { revalidate: 3600 }
@@ -96,6 +99,19 @@ export async function GET() {
       }
     } catch (e) {
       console.error('Failed to fetch venues.json:', e)
+    }
+
+    const resolveScheduledVenue = async (season: number, matchKey: string, scheduled?: MatchVenue, saved?: string | null) => {
+      const explicit = fixtureVenue(scheduled, venuesMap)
+      if (explicit) return explicit
+      try {
+        const csv = await fetchMNPText(`season-${season}/matches.csv`)
+        const listed = fixtureVenue(venueFromMatchesCsv(csv, season, matchKey), venuesMap)
+        if (listed) return listed
+      } catch {
+        // The synced scorecard is still usable if the archive is unavailable.
+      }
+      return fixtureVenue(saved, venuesMap)
     }
 
     // If we have season data, use schedule dates to determine next match
@@ -122,33 +138,15 @@ export async function GET() {
         dayAfterMatch.setDate(dayAfterMatch.getDate() + 1) // Tuesday after the match
 
         if (today < dayAfterMatch) {
-          // This match is still current or upcoming
-          const isHome = match.side === 'vs'
-
-          // Determine venue from season data
-          let venueName = 'Georgetown Pizza and Arcade' // default for TWC home
-          if (!isHome) {
-            // Away game - get opponent's venue key and look up name
-            const oppTeam = seasonData.teams[match.opp.key]
-            if (oppTeam?.venue) {
-              // Look up venue name from key
-              venueName = venuesMap[oppTeam.venue] || oppTeam.venue
-            }
-          }
-
-          // Check if match exists in database to get actual venue (and state)
+          // Home/away denotes picking order, not the location of a playoff.
           const { data: dbMatch } = await supabase
             .from('matches')
             .select('venue_name, state')
             .eq('match_key', match.match_key)
             .single<{ venue_name: string; state: string }>()
 
-          if (dbMatch?.venue_name) {
-            venueName = standardizeVenueName(dbMatch.venue_name) || dbMatch.venue_name
-          }
-
           return NextResponse.json({
-            venue: venueName,
+            venue: await resolveScheduledVenue(currentSeason, match.match_key, match.venue, dbMatch?.venue_name),
             opponent: match.opp.name,
             matchKey: match.match_key,
             week: parseInt(match.week),
@@ -170,7 +168,7 @@ export async function GET() {
           .single<{ venue_name: string; state: string }>()
 
         return NextResponse.json({
-          venue: standardizeVenueName(dbMatch?.venue_name || null) || 'Georgetown Pizza and Arcade',
+          venue: await resolveScheduledVenue(currentSeason, lastMatch.match_key, lastMatch.venue, dbMatch?.venue_name),
           opponent: lastMatch.opp.name,
           matchKey: lastMatch.match_key,
           week: parseInt(lastMatch.week),
@@ -247,7 +245,7 @@ export async function GET() {
     }
 
     return NextResponse.json({
-      venue: standardizeVenueName(matchData.venue_name) || 'Georgetown Pizza and Arcade',
+      venue: await resolveScheduledVenue(matchData.season, matchData.match_key, null, matchData.venue_name),
       opponent: opponentName,
       matchKey: matchData.match_key,
       week: matchData.week,
