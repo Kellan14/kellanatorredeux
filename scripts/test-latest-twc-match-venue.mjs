@@ -42,12 +42,12 @@ const next = async () => {
   assert.equal(data.isUpcoming, true)
   return data.venue
 }
-assert.equal(await next(), 'The 4Bs', 'CSV match venue overrides synced/team home guesses')
+assert.equal(await next(), '4Bs', 'CSV match venue overrides synced/team home guesses')
 match.venue = { key: 'GPA' }
 assert.equal(await next(), 'Georgetown Pizza and Arcade', 'An explicit schedule venue wins')
 assert.equal(csvReads, 1, 'No CSV download when the schedule includes a venue')
 match.venue = 'TBD'
-assert.equal(await next(), 'The 4Bs', 'Placeholder venue does not override CSV')
+assert.equal(await next(), '4Bs', 'Placeholder venue does not override CSV')
 csv = '14,20261214,NLT,TWC,OLF'
 savedVenue = 'Ice Box'
 assert.equal(await next(), 'Icebox', 'Unrelated/reversed row cannot override saved fixture')

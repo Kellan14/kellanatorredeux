@@ -39,6 +39,7 @@ import { authFetch } from '@/lib/auth-fetch'
 import { PlayerCombobox } from '@/components/ui/player-combobox'
 import { useMachineCanon } from '@/hooks/use-machine-canon'
 import { statisticsQueryKey, statisticsResults } from '@/lib/statistics-cache'
+import { venuesMatch } from '@/lib/venue-mappings'
 
 interface Team {
   key: string
@@ -473,7 +474,7 @@ export default function StatsPage() {
 
       // Set venue from latest match
       if (latestMatch.venue) {
-        setSelectedVenue(latestMatch.venue)
+        setSelectedVenue(filteredVenues.find((v: Venue) => venuesMatch(v.name, latestMatch.venue))?.name ?? latestMatch.venue)
       } else {
         // Fallback to GPA
         const gpa = filteredVenues.find((v: Venue) =>

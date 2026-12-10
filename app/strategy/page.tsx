@@ -62,6 +62,7 @@ import { useMachineCanon } from '@/hooks/use-machine-canon'
 import { MachinePicker } from '@/components/strategy/MachinePicker'
 import { AnnouncedResponse } from '@/components/strategy/AnnouncedResponse'
 import { useStrategyLiveMatch } from '@/hooks/use-strategy-live-match'
+import { venuesMatch } from '@/lib/venue-mappings'
 import { TwcPlayerAvailability } from '@/components/twc-player-availability'
 import { PlayerAvailability } from '@/components/player-availability'
 import type { PlayerMachineStats, OptimizationResult } from '@/types/strategy'
@@ -141,11 +142,10 @@ export default function StrategyPage() {
   const [selectedVenue, setSelectedVenue] = useState<string>('')
   const [selectedOpponent, setSelectedOpponent] = useState<string>('')
   const [liveFixture,setLiveFixture]=useState<{matchKey:string;matchDate:string;opponent:string;venue:string}>()
-  const venueKey=(v:string)=>v.toLowerCase().replace(/\s+/g,'')
-  const sameFixture=!!liveFixture&&liveFixture.opponent===selectedOpponent&&venueKey(liveFixture.venue)===venueKey(selectedVenue)
+  const sameFixture=!!liveFixture&&liveFixture.opponent===selectedOpponent&&venuesMatch(liveFixture.venue,selectedVenue)
   const {snapshot,status:liveStatus}=useStrategyLiveMatch(sameFixture?liveFixture.matchKey:undefined,sameFixture?liveFixture.matchDate:undefined)
   const live=snapshot&&(snapshot.venueKey===venues.find(v=>v.name===selectedVenue)?.key||
-    venueKey(snapshot.venue)===venueKey(selectedVenue))?snapshot:null
+    venuesMatch(snapshot.venue,selectedVenue))?snapshot:null
   const [strategyTab,setStrategyTab]=useState('picking')
   const [responseTab,setResponseTab]=useState('singles')
   const [jumpToLiveReply,setJumpToLiveReply]=useState(false)
@@ -759,11 +759,7 @@ export default function StrategyPage() {
 
       // Set venue from latest match
       if (latestMatch.venue) {
-        // Match by lowercase to handle standardization differences (e.g., "Icebox" vs "Ice Box")
-        const matchVenueLower = latestMatch.venue.toLowerCase().replace(/\s+/g, '')
-        const matchingVenue = venuesData.venues.find((v: Venue) =>
-          v.name.toLowerCase().replace(/\s+/g, '') === matchVenueLower
-        )
+        const matchingVenue = venuesData.venues.find((v: Venue) => venuesMatch(v.name, latestMatch.venue))
         if (matchingVenue) {
           setSelectedVenue(matchingVenue.name)
         } else {

@@ -30,6 +30,7 @@ import { PlayerCombobox } from '@/components/ui/player-combobox'
 import { createSupabaseClient } from '@/lib/supabase'
 import { authFetch } from '@/lib/auth-fetch'
 import { usePlayerNames } from '@/hooks/use-player-names'
+import { venuesMatch } from '@/lib/venue-mappings'
 import type { User as SupabaseUser } from '@supabase/supabase-js'
 
 interface Venue {
@@ -194,9 +195,9 @@ export default function OptionsPage() {
 
       // Default to next match venue, fall back to first venue
       const nextMatchVenue = matchData.venue
-      const matchVenueExists = nextMatchVenue && venueList.some((v: Venue) => v.name === nextMatchVenue)
-      if (matchVenueExists) {
-        setSelectedVenue(nextMatchVenue)
+      const matchVenue = nextMatchVenue && venueList.find((v: Venue) => venuesMatch(v.name, nextMatchVenue))
+      if (matchVenue) {
+        setSelectedVenue(matchVenue.name)
       } else if (venueList.length > 0) {
         setSelectedVenue(venueList[0].name)
       }

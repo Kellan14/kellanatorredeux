@@ -3,6 +3,8 @@
 export const venueMappings: Record<string, string> = {
   // 4Bs variations
   "4bs": "4Bs",
+  "the 4bs": "4Bs",
+  "The 4Bs": "4Bs",
   "4bs tavern": "4Bs",
   "4Bs Tavern": "4Bs",
   "four b's": "4Bs",

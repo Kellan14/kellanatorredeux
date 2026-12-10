@@ -276,6 +276,8 @@ function HomePageContent() {
 
   // Player performance profile
   const [playerPerformance, setPlayerPerformance] = useState<any>(null)
+  const [loadingPerformance, setLoadingPerformance] = useState(false)
+  const [performanceError, setPerformanceError] = useState(false)
   const [playerName, setPlayerName] = useState<string>('')
   const [ownPerformanceVenueSpecific, setOwnPerformanceVenueSpecific] = useState(true)
   const [venueMachines, setVenueMachines] = useState<string[]>([])
@@ -885,6 +887,8 @@ function HomePageContent() {
   const fetchPlayerPerformance = async () => {
     const requestId = ++performanceRequestId.current
     setPlayerPerformance(null)
+    setLoadingPerformance(true)
+    setPerformanceError(false)
     console.log('Fetching player performance for:', playerName, 'at venue:', venue, 'venue-specific:', ownPerformanceVenueSpecific)
     try {
       const url = `/api/player-analysis?` +
@@ -904,22 +908,17 @@ function HomePageContent() {
         if (requestId !== performanceRequestId.current) return
         console.log('Player performance data:', data)
 
-        // If venue-specific returned no data, try all venues
-        if (ownPerformanceVenueSpecific && (!data.machinePerformance || data.machinePerformance.length === 0)) {
-          console.log('No venue-specific data found, switching to all venues')
-          setOwnPerformanceVenueSpecific(false)
-          return
-        }
-
         setPlayerPerformance(data)
       } else {
         console.error('Performance API failed:', response.status)
-        setPlayerPerformance(null)
+        setPerformanceError(true)
       }
     } catch (error) {
       if (requestId !== performanceRequestId.current) return
       console.error('Error fetching player performance:', error)
-      setPlayerPerformance(null)
+      setPerformanceError(true)
+    } finally {
+      if (requestId === performanceRequestId.current) setLoadingPerformance(false)
     }
   }
 
@@ -1796,9 +1795,7 @@ function HomePageContent() {
                     onReset={sectionRanges.performance ? () => resetSectionRange('performance') : undefined}
                     onChange={(edge, value) => updateSectionRange('performance', edge, value)} />
                 </div>
-                {playerPerformance && playerPerformance.machinePerformance && playerPerformance.machinePerformance.length > 0 ? (
-                <>
-                  <div className="flex items-center space-x-2 mb-3">
+                <div className="flex items-center space-x-2 mb-3">
                     <Checkbox
                       id="own-performance-venue-specific"
                       checked={ownPerformanceVenueSpecific}
@@ -1810,7 +1807,8 @@ function HomePageContent() {
                     >
                       Venue Specific
                     </label>
-                  </div>
+                </div>
+                {playerPerformance?.machinePerformance?.length > 0 ? (
                   <div className="overflow-x-auto">
                     <Table>
                       <TableHeader>
@@ -1873,13 +1871,14 @@ function HomePageContent() {
                       </TableBody>
                     </Table>
                   </div>
-                </>
                 ) : (
-                  <div className="text-sm text-muted-foreground">
-                    {!playerPerformance ? 'No performance data loaded yet...' :
-                     !playerPerformance.machinePerformance ? 'No machine performance data...' :
-                     playerPerformance.machinePerformance.length === 0 ? 'No machines played at this venue yet' :
-                     'Unknown state'}
+                  <div className="text-sm text-muted-foreground" aria-live="polite">
+                    {loadingPerformance ? 'Loading performance…'
+                      : performanceError ? 'Could not load performance data. Change a filter to try again.'
+                        : venueMachines.length === 0 ? 'No machine list is available for this venue.'
+                          : ownPerformanceVenueSpecific
+                            ? 'No recorded games on the current machines at this venue for these seasons. Uncheck Venue Specific to see results from other venues.'
+                            : 'No recorded games on these machines for the selected seasons.'}
                   </div>
                 )}
               </CardContent>

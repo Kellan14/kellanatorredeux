@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { supabase, fetchAllRecords } from '@/lib/supabase'
 import { getTeamRoster } from '@/lib/team-roster'
 import { rankTeamPicks, type CachedTeamPick } from '@/lib/top-picks-cache'
+import { venuesMatch } from '@/lib/venue-mappings'
 
 export const dynamic = 'force-dynamic'
 
@@ -47,7 +48,9 @@ export async function GET(request: NextRequest) {
           .select('generation, game_id, team_key, season, machine, player_names')
           .eq('generation', generation)
           .eq('team_key', teamRow.team_key)
-          .order('game_id', { ascending: true })
+          .order('game_id', { ascending: true }),
+        1000,
+        null, // game_id is unique within generation + team; this cache has no id column.
       ),
     ])
     const rosterPlayers = roster.rosterPlayers
@@ -60,7 +63,7 @@ export async function GET(request: NextRequest) {
       const venuesRes = await fetch(new URL('/api/venues', request.url), { cache: 'no-store' })
       if (!venuesRes.ok) throw new Error('Venue machine lookup failed')
       const venuesData = await venuesRes.json() as { venues?: Array<{ name: string; machines: string[] }> }
-      venueMachines = venuesData.venues?.find(v => v.name === venue)?.machines || []
+      venueMachines = venuesData.venues?.find(v => venuesMatch(v.name, venue))?.machines || []
     }
     if (venueMachines.length === 0) {
       return NextResponse.json({ cached: false, reason: 'venue machines unavailable', rosterPlayers }, { status: 404 })

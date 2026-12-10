@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Search, Heart, Info } from 'lucide-react'
 import { getMachineImagePath, getMachineThumbnailPath, getFallbackImage } from '@/lib/machine-images'
+import { venuesMatch } from '@/lib/venue-mappings'
 
 interface Machine {
   key: string
@@ -48,7 +49,7 @@ export default function MachinesPage() {
         if (matchRes.ok && venuesRes.ok) {
           const matchData = await matchRes.json()
           const venuesData = await venuesRes.json()
-          const venue = (venuesData.venues || []).find((v: any) => v.name === matchData.venue)
+          const venue = (venuesData.venues || []).find((v: { name: string }) => venuesMatch(v.name, matchData.venue))
           if (matchData.venue && venue) {
             setNextMatch({
               venue: matchData.venue,

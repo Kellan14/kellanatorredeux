@@ -23,4 +23,8 @@ assert.ok(page.includes('venueMachines.map((machine) =>'))
 assert.ok(!page.includes('setMachinesAtVenue'))
 assert.ok(!page.includes('/api/machine-advantages?'))
 assert.ok(page.includes('getMachineDisplayName(machine)'))
+assert.equal((page.match(/setOwnPerformanceVenueSpecific\(/g) ?? []).length, 1,
+  'Only the checkbox should change the venue-specific preference')
+assert.ok(page.indexOf('id="own-performance-venue-specific"') < page.indexOf('{playerPerformance?.machinePerformance?.length > 0'),
+  'The checkbox must stay visible when venue results are empty')
 console.log('Dashboard season range tests passed')
